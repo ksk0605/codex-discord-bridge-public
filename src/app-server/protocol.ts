@@ -367,7 +367,9 @@ const AgentMessageItemSchema = z
   .passthrough();
 const CommandExecutionItemSchema = z
   .object({
-    command: ProtocolShortTextSchema,
+    // Agents sometimes inline large payloads (e.g. base64 images) in a shell command. Rejecting
+    // the item fails the whole transport, so accept anything that fits a protocol line.
+    command: ProtocolLargeTextSchema,
     cwd: ProtocolPathSchema,
     id: ProtocolIdentifierSchema,
     status: CompletionStatusSchema,

@@ -545,6 +545,31 @@ describe("AppServerClient", () => {
     },
   );
 
+  it("accepts a command item whose command is far larger than 64 KiB", async () => {
+    const { client, server } = createClient();
+    const started = vi.fn();
+    client.onNotification("item/started", started);
+    const command = `/bin/zsh -lc "printf '%s' '${"A".repeat(160_000)}' | base64 -d > shot.png"`;
+    server.send({
+      method: "item/started",
+      params: {
+        item: {
+          type: "commandExecution",
+          id: "call-1",
+          command,
+          commandActions: [],
+          cwd: "/repo",
+          status: "inProgress",
+        },
+        startedAtMs: 1,
+        threadId: "thread-1",
+        turnId: "turn-1",
+      },
+    });
+    await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+    expect(client.closed).toBe(false);
+  });
+
   it.each(["item/started", "item/completed", "turn/completed"])(
     "fails closed on malformed required %s parameters",
     async (method) => {

@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
+import { AppServerRequestError } from "../../src/app-server/client.js";
 import type {
   AuthorizedDiscordSendFileArguments,
   CodexModelCatalogEntry,
@@ -2521,6 +2522,36 @@ describe("AgentRuntime", () => {
     expect(session.starts[1]).toMatch(new RegExp(`^${session.nextThreadId}:`));
     session.emit({ method: "turn/completed", threadId: session.nextThreadId, turnId: "turn-2" });
     await expect(next).resolves.toBeUndefined();
+  });
+
+  it("recovers a closed App Server and still runs a fresh-thread turn", async () => {
+    const dead = new FakeSession();
+    dead.start = async () => {
+      throw new AppServerRequestError("RUNTIME", "Codex App Server is closed.", "not-sent");
+    };
+    const recovered = new FakeSession();
+    const output = { sendText: vi.fn(async () => [testReceipt()]) } satisfies AgentRuntimeOutput;
+    const server = {
+      start: vi.fn().mockResolvedValueOnce(dead).mockResolvedValueOnce(recovered),
+      stop: vi.fn(async () => undefined),
+    };
+    const runtime = new AgentRuntime(
+      { ...ports(dead, output), appServer: server },
+      { clock: immediateClock, recoveryBaseDelayMs: 1 },
+    );
+    await runtime.start();
+
+    const fresh = runtime.enqueue({ ...input, freshThread: true });
+    await vi.waitFor(() => expect(recovered.starts).toHaveLength(1));
+    expect(server.stop).toHaveBeenCalled();
+    expect(recovered.creationKey).toMatch(/^[0-9a-f-]{36}$/);
+    expect(recovered.starts[0]).toMatch(new RegExp(`^${recovered.nextThreadId}:`));
+    recovered.emit({
+      method: "turn/completed",
+      threadId: recovered.nextThreadId,
+      turnId: "turn-1",
+    });
+    await expect(fresh).resolves.toBeUndefined();
   });
 
   it("keeps the replacement usable when old-thread cleanup is unsupported", async () => {

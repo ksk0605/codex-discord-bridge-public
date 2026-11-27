@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { appServerRequestDelivery } from "../app-server/client.js";
 import type { ServerRequestResult } from "../app-server/protocol.js";
 import type {
   AuthorizedDiscordSendFileArguments,
@@ -681,7 +682,7 @@ export class AgentRuntime {
 
   private async runTurnActive(item: TurnItem): Promise<void> {
     if (this.deliveryPaused) throw new BridgeError("CONFLICT", "Agent runtime delivery is paused.");
-    if (item.freshThread === true) await this.replaceThreadForTurn();
+    if (item.freshThread === true) await this.replaceThreadForTurnRecovering();
     const progressSource = progressSourceFor(item);
     await this.forwardProgress(item, () => this.ports.progress?.running(progressSource));
     const binding = this.binding;
@@ -1501,6 +1502,19 @@ export class AgentRuntime {
 
   // Moves the agent to a new Codex thread right before a turn that asked for one
   // (inject --new-thread). The turn is already active, so no other turn can run in between.
+  // A dead App Server transport (e.g. after a protocol error in an earlier turn) refuses
+  // thread/start before sending it. Plain turns already recover on startTurn failure; without
+  // this, a fresh-thread turn (hub wakes) would be dropped instead.
+  private async replaceThreadForTurnRecovering(): Promise<void> {
+    try {
+      await this.replaceThreadForTurn();
+    } catch (error) {
+      if (appServerRequestDelivery(error) !== "not-sent") throw error;
+      await this.recover(error);
+      await this.replaceThreadForTurn();
+    }
+  }
+
   private async replaceThreadForTurn(): Promise<void> {
     const oldBinding = this.binding;
     const session = this.session;
