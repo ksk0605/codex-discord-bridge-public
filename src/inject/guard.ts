@@ -2,10 +2,13 @@
 // Defaults follow ebibibi/ebi-agent-chat-relay's RelayGuard: at most two agent-to-agent
 // hops, one request per sender per minute, and a cap per ten-minute window.
 
+// 2026-12-02 (assistant hub #1898, owner-approved): the one-minute per-sender cooldown and ten turns
+// per ten minutes stalled the chief→lead hand-offs during an urgent rollout. Loop protection stays
+// with the hop limit and the hub's own hop count.
 export const DEFAULT_MAX_HOP = 2;
-export const DEFAULT_SENDER_COOLDOWN_MS = 60_000;
+export const DEFAULT_SENDER_COOLDOWN_MS = 10_000;
 export const DEFAULT_WINDOW_MS = 600_000;
-export const DEFAULT_MAX_PER_WINDOW = 10;
+export const DEFAULT_MAX_PER_WINDOW = 30;
 
 export type InjectGuardRejection = "hop-limit" | "sender-cooldown" | "rate-limit";
 
