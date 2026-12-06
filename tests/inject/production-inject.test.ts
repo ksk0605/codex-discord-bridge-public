@@ -219,17 +219,17 @@ describe("inject in the production agent", () => {
 
     const response = await sendInjectRequest(socketPath, {
       version: 1,
-      text: "아침 브리핑 만들어서 올려",
-      from: "cron:morning",
+      text: "[허브 작업 #2680] 공지 정책 반영\n상세 지시와 task_claim(id=2680)",
+      from: "hub:task-2680",
     });
 
     expect(response).toEqual({ ok: true, channelId: CHANNEL, messageId: POSTED });
     const sends = vi.mocked(discord.sendMessage).mock.calls;
     expect(sends[0]?.[0]).toBe(CHANNEL);
-    expect(sends[0]?.[1].content.startsWith(INJECT_MARKER)).toBe(true);
+    expect(sends[0]?.[1].content).toBe("**허브 #2680 · 공지 정책 반영**");
     expect(sends.some(([channelId]) => channelId === LOG_CHANNEL)).toBe(true);
     await vi.waitFor(() => expect(starts).toHaveLength(1));
-    expect(starts[0]?.input).toContain("아침 브리핑 만들어서 올려");
+    expect(starts[0]?.input).toContain("상세 지시와 task_claim(id=2680)");
     expect(starts[0]?.input).toContain(INJECT_MARKER);
     expect(starts[0]?.source).toMatchObject({
       channelId: CHANNEL,

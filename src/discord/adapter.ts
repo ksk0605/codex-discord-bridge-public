@@ -188,6 +188,7 @@ export interface DiscordInjectedTurn {
   readonly channelId: string;
   readonly authorId: string;
   readonly text: string;
+  readonly visibleText?: string;
   // Also post the final answer here. The inject service checks it against its allowlist.
   readonly announceChannelId?: string;
   // Run the turn in a fresh Codex thread instead of the agent's ongoing one.
@@ -864,7 +865,7 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
     input: DiscordInjectedTurn,
   ): Promise<{ receipt: DiscordInjectedReceipt; completion: Promise<void> }> {
     const posted = await this.options.transport.sendMessage(input.channelId, {
-      content: input.text,
+      content: input.visibleText ?? input.text,
     });
     const source: DiscordObservationSource = Object.freeze({
       channelId: input.channelId,
