@@ -329,16 +329,30 @@ async function writeAll(handle: FileHandle, bytes: Uint8Array): Promise<void> {
   }
 }
 
-function parseContentLength(response: Response, expected: number): void {
+function expectedDownloadLength(response: Response, attachment: ValidatedAttachment): number {
   const value = response.headers.get("content-length");
-  if (value === null) return;
+  if (value === null) return attachment.size;
   if (!/^(?:0|[1-9][0-9]*)$/u.test(value)) {
     throw runtimeError("Discord attachment response length is invalid.");
   }
   const length = Number(value);
-  if (!Number.isSafeInteger(length) || length !== expected || length > MAX_DISCORD_FILE_BYTES) {
+  const responseType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+  const attachmentType = attachment.contentType?.toLowerCase();
+  // Discord may serve a different encoding size for a photo than its message metadata.
+  const photo =
+    response.status === 200 &&
+    responseType === attachmentType &&
+    (responseType === "image/webp" ||
+      responseType === "image/png" ||
+      responseType === "image/jpeg");
+  if (
+    !Number.isSafeInteger(length) ||
+    length > MAX_DISCORD_FILE_BYTES ||
+    (length !== attachment.size && (!photo || length === 0))
+  ) {
     throw runtimeError("Discord attachment response length did not match metadata.");
   }
+  return length;
 }
 
 async function closeQuietly(handle: FileHandle | undefined): Promise<void> {
@@ -486,8 +500,9 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
     let published = false;
     try {
       await mkdir(stagingBatch, { mode: 0o700 });
+      const sizes: number[] = [];
       for (const attachment of input.attachments) {
-        await this.download(stagingBatch, attachment, controller);
+        sizes.push(await this.download(stagingBatch, attachment, controller));
       }
       await this.fileSystem.syncDirectory(stagingBatch);
       await this.revalidateDirectories(inboxIdentity, stagingIdentity);
@@ -499,10 +514,10 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
       published = true;
       await this.fileSystem.syncDirectory(inbox);
       const records = await Promise.all(
-        input.attachments.map(async (attachment) => ({
+        input.attachments.map(async (attachment, index) => ({
           id: attachment.id,
           filename: attachment.filename,
-          size: attachment.size,
+          size: sizes[index] ?? attachment.size,
           ...(attachment.contentType === undefined ? {} : { contentType: attachment.contentType }),
           localPath: await realpath(join(publishedBatch, attachment.storedBasename)),
         })),
@@ -540,7 +555,7 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
     stagingBatch: string,
     attachment: ValidatedAttachment,
     controller: AbortController,
-  ): Promise<void> {
+  ): Promise<number> {
     const signal = controller.signal;
     const headerTimer = timeoutAbort(
       controller,
@@ -562,7 +577,7 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
     if (!response.ok || response.body === null) {
       throw runtimeError("Discord attachment response was rejected.");
     }
-    parseContentLength(response, attachment.size);
+    const expected = expectedDownloadLength(response, attachment);
 
     const finalPath = join(stagingBatch, attachment.storedBasename);
     const temporaryPath = `${finalPath}.part-${randomUUID()}`;
@@ -590,12 +605,12 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
         }
         if (chunk.done) break;
         received += chunk.value.byteLength;
-        if (received > attachment.size || received > MAX_DISCORD_FILE_BYTES) {
+        if (received > expected || received > MAX_DISCORD_FILE_BYTES) {
           throw runtimeError("Discord attachment response exceeded its byte limit.");
         }
         await awaitWithSignal(writeAll(handle, chunk.value), signal);
       }
-      if (received !== attachment.size) {
+      if (received !== expected) {
         throw runtimeError("Discord attachment response size did not match metadata.");
       }
       await awaitWithSignal(handle.sync(), signal);
@@ -603,6 +618,7 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
       handle = undefined;
       await awaitWithSignal(rename(temporaryPath, finalPath), signal);
       completed = true;
+      return received;
     } catch (error) {
       if (signal.aborted) throw abortReason(signal);
       if (error instanceof BridgeError) throw error;
