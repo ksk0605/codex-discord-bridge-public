@@ -363,6 +363,24 @@ describe("DiscordAttachmentStore", () => {
     expect(await readFile(saved.localPath, "utf8")).toBe("image bytes");
   });
 
+  it("records the CDN photo format when Discord transcodes the attachment", async () => {
+    const attachmentStore = store(
+      vi.fn<typeof fetch>(
+        async () =>
+          new Response("image bytes", {
+            headers: { "Content-Length": "11", "Content-Type": "image/png" },
+          }),
+      ),
+    );
+    await attachmentStore.initialize();
+
+    const [saved] = await attachmentStore.persist(
+      batch([attachment({ filename: "photo.png", contentType: "image/jpeg" })]),
+    );
+
+    expect(saved).toMatchObject({ size: 11, contentType: "image/png" });
+  });
+
   it("publishes nothing when a later attachment fails", async () => {
     const secondId = "100000000000000004";
     const fetchImplementation = vi

@@ -329,22 +329,23 @@ async function writeAll(handle: FileHandle, bytes: Uint8Array): Promise<void> {
   }
 }
 
-function expectedDownloadLength(response: Response, attachment: ValidatedAttachment): number {
+const PHOTO_TYPES = new Set(["image/webp", "image/png", "image/jpeg"]);
+
+function downloadMetadata(response: Response, attachment: ValidatedAttachment) {
   const value = response.headers.get("content-length");
-  if (value === null) return attachment.size;
-  if (!/^(?:0|[1-9][0-9]*)$/u.test(value)) {
+  if (value !== null && !/^(?:0|[1-9][0-9]*)$/u.test(value)) {
     throw runtimeError("Discord attachment response length is invalid.");
   }
-  const length = Number(value);
+  const length = value === null ? attachment.size : Number(value);
   const responseType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
   const attachmentType = attachment.contentType?.toLowerCase();
-  // Discord may serve a different encoding size for a photo than its message metadata.
+  // Discord can transcode between supported photo formats while retaining the original metadata.
   const photo =
     response.status === 200 &&
-    responseType === attachmentType &&
-    (responseType === "image/webp" ||
-      responseType === "image/png" ||
-      responseType === "image/jpeg");
+    responseType !== undefined &&
+    PHOTO_TYPES.has(responseType) &&
+    attachmentType !== undefined &&
+    PHOTO_TYPES.has(attachmentType);
   if (
     !Number.isSafeInteger(length) ||
     length > MAX_DISCORD_FILE_BYTES ||
@@ -352,7 +353,7 @@ function expectedDownloadLength(response: Response, attachment: ValidatedAttachm
   ) {
     throw runtimeError("Discord attachment response length did not match metadata.");
   }
-  return length;
+  return { size: length, contentType: photo ? responseType : attachment.contentType };
 }
 
 async function closeQuietly(handle: FileHandle | undefined): Promise<void> {
@@ -500,9 +501,9 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
     let published = false;
     try {
       await mkdir(stagingBatch, { mode: 0o700 });
-      const sizes: number[] = [];
+      const downloads: Awaited<ReturnType<DiscordAttachmentStore["download"]>>[] = [];
       for (const attachment of input.attachments) {
-        sizes.push(await this.download(stagingBatch, attachment, controller));
+        downloads.push(await this.download(stagingBatch, attachment, controller));
       }
       await this.fileSystem.syncDirectory(stagingBatch);
       await this.revalidateDirectories(inboxIdentity, stagingIdentity);
@@ -514,11 +515,11 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
       published = true;
       await this.fileSystem.syncDirectory(inbox);
       const records = await Promise.all(
-        input.attachments.map(async (attachment, index) => ({
+        downloads.map(async ({ attachment, size, contentType }) => ({
           id: attachment.id,
           filename: attachment.filename,
-          size: sizes[index] ?? attachment.size,
-          ...(attachment.contentType === undefined ? {} : { contentType: attachment.contentType }),
+          size,
+          ...(contentType === undefined ? {} : { contentType }),
           localPath: await realpath(join(publishedBatch, attachment.storedBasename)),
         })),
       );
@@ -555,7 +556,7 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
     stagingBatch: string,
     attachment: ValidatedAttachment,
     controller: AbortController,
-  ): Promise<number> {
+  ) {
     const signal = controller.signal;
     const headerTimer = timeoutAbort(
       controller,
@@ -577,7 +578,7 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
     if (!response.ok || response.body === null) {
       throw runtimeError("Discord attachment response was rejected.");
     }
-    const expected = expectedDownloadLength(response, attachment);
+    const { size: expected, contentType } = downloadMetadata(response, attachment);
 
     const finalPath = join(stagingBatch, attachment.storedBasename);
     const temporaryPath = `${finalPath}.part-${randomUUID()}`;
@@ -618,7 +619,7 @@ export class DiscordAttachmentStore implements DiscordAttachmentStorePort {
       handle = undefined;
       await awaitWithSignal(rename(temporaryPath, finalPath), signal);
       completed = true;
-      return received;
+      return { attachment, size: received, contentType };
     } catch (error) {
       if (signal.aborted) throw abortReason(signal);
       if (error instanceof BridgeError) throw error;
