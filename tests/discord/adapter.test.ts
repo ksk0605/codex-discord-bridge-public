@@ -19,6 +19,7 @@ import type {
   DiscordMessageAttachment,
 } from "../../src/discord/attachments.js";
 import type { LocalDiscordAttachment } from "../../src/discord/format.js";
+import { DiscordQuestionRouter } from "../../src/discord/question-router.js";
 import { BridgeError } from "../../src/domain/errors.js";
 import type {
   AccessPolicy,
@@ -1810,6 +1811,82 @@ describe("DiscordGatewayAdapter", () => {
 });
 
 describe("DiscordJsGatewayTransport", () => {
+  it.each(["accept", "decline"] as const)(
+    "delivers a real confirmation component click through the gateway and router: %s",
+    async (action) => {
+      const send = vi.fn(async (_payload: unknown) => ({ id: PROGRESS_MESSAGE, guildId: GUILD }));
+      const emitter = Object.assign(new EventEmitter(), {
+        user: { id: BOT },
+        channels: { fetch: vi.fn(async () => ({ isSendable: () => true, send })) },
+      });
+      const transport = new DiscordJsGatewayTransport(emitter as unknown as Client);
+      const router = new DiscordQuestionRouter({
+        ownerId: OWNER,
+        sendQuestion: (source, content, buttons) =>
+          transport.sendMessage(source.channelId, {
+            content,
+            ...(buttons === undefined ? {} : { buttons }),
+            replyToMessageId: source.messageId,
+          }),
+      });
+      const context = fixture(document(), undefined, undefined, { questions: router });
+      const unsubscribe = transport.onButton((event) => context.adapter.handleButton(event));
+      const response = router.requestElicitation(
+        71,
+        {
+          serverName: "cua_repl",
+          threadId: "thread",
+          mode: "form",
+          message: 'Allow Computer Use to use "Google Chrome"?',
+          requestedSchema: { type: "object", properties: {} },
+        },
+        { channelId: CHANNEL, messageId: MESSAGE },
+      );
+      let resolved = false;
+      void response.then(() => {
+        resolved = true;
+      });
+      const reply = vi.fn(async () => undefined);
+      try {
+        await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+        const payload = send.mock.calls[0]?.[0] as {
+          components: Array<{ toJSON(): { components: Array<{ custom_id: string }> } }>;
+        };
+        const components = payload.components[0]?.toJSON().components;
+        const customId = components?.find((button) =>
+          button.custom_id.endsWith(`:${action}`),
+        )?.custom_id;
+        expect(customId).toBeDefined();
+        const click = {
+          isButton: () => true,
+          customId,
+          message: { id: PROGRESS_MESSAGE },
+          channelId: CHANNEL,
+          channel: { isThread: () => false },
+          guildId: GUILD,
+          user: { id: USER },
+          deferred: false,
+          replied: false,
+          reply,
+        };
+        emitter.emit(Events.InteractionCreate, click);
+        await vi.waitFor(() => expect(reply).toHaveBeenCalledOnce());
+        expect(resolved).toBe(false);
+        emitter.emit(Events.InteractionCreate, { ...click, user: { id: OWNER } });
+        await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(2));
+        await expect(response).resolves.toEqual({
+          action,
+          content: action === "accept" ? {} : null,
+        });
+        expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+        expect(context.runtime.enqueue).not.toHaveBeenCalled();
+      } finally {
+        unsubscribe();
+        router.cancelAll();
+      }
+    },
+  );
+
   it("creates a message-started progress thread from the exact source message", async () => {
     const startThread = vi.fn(async () => ({
       id: THREAD,

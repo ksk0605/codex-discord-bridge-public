@@ -50,7 +50,7 @@ import type { DiscordAttachmentStorePort, DiscordMessageAttachment } from "./att
 import { type CodexSubcommand, MAX_STEER_TEXT_LENGTH } from "./commands.js";
 import { redactDiscordSecrets } from "./format.js";
 import { chunkDiscordMarkdown } from "./markdown-tables.js";
-import type { DiscordQuestionRouter } from "./question-router.js";
+import { type DiscordQuestionRouter, QUESTION_BUTTON_PREFIX } from "./question-router.js";
 
 export type DiscordLocation = "dm" | "guild" | "thread";
 export type CodexCommandName = CodexSubcommand;
@@ -1802,7 +1802,11 @@ export class DiscordJsGatewayTransport implements DiscordGatewayTransport {
 
   onButton(handler: AsyncEventHandler<DiscordButtonEvent>): () => void {
     const wrapped = (interaction: import("discord.js").Interaction) => {
-      if (!interaction.isButton() || !interaction.customId.startsWith(APPROVAL_BUTTON_PREFIX))
+      if (
+        !interaction.isButton() ||
+        (!interaction.customId.startsWith(APPROVAL_BUTTON_PREFIX) &&
+          !interaction.customId.startsWith(QUESTION_BUTTON_PREFIX))
+      )
         return;
       const location = interactionLocation(interaction.guildId, interaction.channel);
       const parentId = parentChannelId(interaction.channel);

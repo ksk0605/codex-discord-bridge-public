@@ -48,9 +48,10 @@ export interface DiscordQuestionButtonReply {
   readonly customId: string;
 }
 
+export const QUESTION_BUTTON_PREFIX = "codex-question:";
 const CONFIRMATION_BUTTONS: readonly DiscordQuestionButton[] = [
-  { customId: "codex-question:accept", label: "승인", style: "success" },
-  { customId: "codex-question:decline", label: "거절", style: "danger" },
+  { customId: `${QUESTION_BUTTON_PREFIX}accept`, label: "승인", style: "success" },
+  { customId: `${QUESTION_BUTTON_PREFIX}decline`, label: "거절", style: "danger" },
 ];
 
 export interface DiscordQuestionRouterOptions {
@@ -479,9 +480,9 @@ export class DiscordQuestionRouter {
 
   handleButton(reply: DiscordQuestionButtonReply): string | undefined {
     const content =
-      reply.customId === "codex-question:accept"
+      reply.customId === `${QUESTION_BUTTON_PREFIX}accept`
         ? "승인"
-        : reply.customId === "codex-question:decline"
+        : reply.customId === `${QUESTION_BUTTON_PREFIX}decline`
           ? "거절"
           : undefined;
     if (content === undefined) return undefined;

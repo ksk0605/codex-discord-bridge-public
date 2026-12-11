@@ -42,3 +42,11 @@
 - Red/green regression: 8 failures before implementation; focused 90 tests passed afterward.
 - `npm run check`, `npm run build`, `git diff --check`: passed. Full suite: 49 files, 1,288 tests passed.
 - Live button delivery and an approved Chrome read remain pending the next admin-only idle restart.
+
+
+## Gateway click regression
+- Live follow-up exposed a missed integration boundary: DiscordJsGatewayTransport.onButton filtered out every custom ID outside the command-approval prefix, including the new confirmation cards.
+- Add the shared question-button prefix to that transport filter. All owner/card/channel/expiry checks remain in the question router.
+- Integration regressions now create the actual Discord message components, emit an InteractionCreate event using that component ID, route through the real transport and adapter to the real router, reject a non-owner, and accept/decline for the owner.
+- Both integration tests failed before the fix (zero replies) and passed afterward. Focused 92 tests passed; full 49-file suite 1,290 tests passed; check/build/diff-check passed.
+- Live owner click and Chrome read still required before declaring the access repaired.
