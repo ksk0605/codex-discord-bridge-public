@@ -119,7 +119,11 @@ describe("Discord question router", () => {
       });
       try {
         await vi.waitFor(() => expect(sendQuestion).toHaveBeenCalledOnce());
-        expect(sendQuestion).toHaveBeenCalledWith(origin, expect.stringContaining("Google Chrome"));
+        expect(sendQuestion).toHaveBeenCalledWith(
+          origin,
+          expect.stringContaining("Google Chrome"),
+          expect.any(Array),
+        );
         expect(resolved).toBe(false);
         expect(router.handleReply({ ...reply("승인"), authorId: "another-owner" })).toBeDefined();
         expect(
@@ -135,6 +139,85 @@ describe("Discord question router", () => {
       }
     },
   );
+
+  it.each(["accept", "decline"] as const)(
+    "binds confirmation buttons to the owner and exact card: %s",
+    async (action) => {
+      const sendQuestion = vi.fn(async (_origin, _text, _buttons) => ({ id: promptId }));
+      const clearQuestionControls = vi.fn(async () => undefined);
+      const router = new DiscordQuestionRouter({ ownerId, sendQuestion, clearQuestionControls });
+      const response = router.requestElicitation(
+        25,
+        {
+          serverName: "cua_repl",
+          threadId: "thread",
+          mode: "form",
+          message: 'Allow Computer Use to use "Google Chrome"?',
+          requestedSchema: { type: "object", properties: {} },
+        },
+        origin,
+      );
+      let resolved = false;
+      void response.then(() => {
+        resolved = true;
+      });
+      try {
+        await vi.waitFor(() => expect(sendQuestion).toHaveBeenCalledOnce());
+        const buttons = sendQuestion.mock.calls[0]?.[2];
+        expect(buttons).toEqual([
+          { customId: "codex-question:accept", label: "승인", style: "success" },
+          { customId: "codex-question:decline", label: "거절", style: "danger" },
+        ]);
+        const event = {
+          channelId: origin.channelId,
+          messageId: promptId,
+          authorId: ownerId,
+          currentOwnerId: ownerId,
+          customId: `codex-question:${action}`,
+        };
+        router.handleButton({ ...event, authorId: "other" });
+        router.handleButton({ ...event, currentOwnerId: "new-owner" });
+        router.handleButton({ ...event, channelId: "other" });
+        router.handleButton({ ...event, messageId: "other" });
+        router.handleButton({ ...event, customId: "codex-question:always" });
+        await Promise.resolve();
+        expect(resolved).toBe(false);
+        router.handleButton(event);
+        await expect(response).resolves.toEqual({
+          action,
+          content: action === "accept" ? {} : null,
+        });
+        expect(clearQuestionControls).toHaveBeenCalledExactlyOnceWith(origin.channelId, promptId);
+        expect(router.handleButton(event)).toBe("이미 종료된 질문입니다.");
+      } finally {
+        router.cancelAll();
+      }
+    },
+  );
+
+  it("does not use confirmation buttons to answer ordinary questions", async () => {
+    const { router, sendQuestion } = setup();
+    const response = router.requestUserInput(26, params, origin);
+    let resolved = false;
+    void response.then(() => {
+      resolved = true;
+    });
+    try {
+      await vi.waitFor(() => expect(sendQuestion).toHaveBeenCalledOnce());
+      expect(
+        router.handleButton({
+          channelId: origin.channelId,
+          messageId: promptId,
+          authorId: ownerId,
+          customId: "codex-question:accept",
+        }),
+      ).toBeUndefined();
+      await Promise.resolve();
+      expect(resolved).toBe(false);
+    } finally {
+      router.cancelAll();
+    }
+  });
 
   it("returns decline for an explicitly rejected empty confirmation", async () => {
     const { router, sendQuestion } = setup();
@@ -179,6 +262,14 @@ describe("Discord question router", () => {
     await vi.advanceTimersByTimeAsync(100);
     await expect(response).resolves.toEqual({ action: "cancel", content: null });
     expect(router.handleReply(reply("승인"))).toBe("이미 종료된 질문입니다.");
+    expect(
+      router.handleButton({
+        channelId: origin.channelId,
+        messageId: promptId,
+        authorId: ownerId,
+        customId: "codex-question:accept",
+      }),
+    ).toBe("이미 종료된 질문입니다.");
   });
 
   it("keeps malformed and credential-like empty forms closed", async () => {

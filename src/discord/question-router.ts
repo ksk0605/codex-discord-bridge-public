@@ -34,12 +34,33 @@ export interface DiscordQuestionReply {
   readonly content: string;
 }
 
+export interface DiscordQuestionButton {
+  readonly customId: string;
+  readonly label: string;
+  readonly style: "success" | "danger";
+}
+
+export interface DiscordQuestionButtonReply {
+  readonly channelId: string;
+  readonly messageId: string;
+  readonly authorId: string;
+  readonly currentOwnerId?: string;
+  readonly customId: string;
+}
+
+const CONFIRMATION_BUTTONS: readonly DiscordQuestionButton[] = [
+  { customId: "codex-question:accept", label: "승인", style: "success" },
+  { customId: "codex-question:decline", label: "거절", style: "danger" },
+];
+
 export interface DiscordQuestionRouterOptions {
   readonly ownerId: string;
   readonly sendQuestion: (
     origin: DiscordQuestionOrigin,
     content: string,
+    buttons?: readonly DiscordQuestionButton[],
   ) => Promise<{ id: string }>;
+  readonly clearQuestionControls?: (channelId: string, messageId: string) => Promise<void>;
   readonly timeoutMs?: number;
 }
 
@@ -47,6 +68,8 @@ interface PendingQuestion {
   readonly threadId: string;
   readonly key: string;
   cardKey?: string;
+  card?: DiscordQuestionOrigin;
+  readonly confirmation: boolean;
   readonly answer: (content: string) => boolean;
   readonly cancel: () => void;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -326,7 +349,7 @@ function formText(intro: string, fields: readonly FormField[]): string {
   if (fields.length === 0) {
     return [
       publicText(intro, 400),
-      "이 요청을 허용하려면 이 메시지에 `승인`, 거부하려면 `거절`이라고 답장해 주세요.",
+      "아래 `승인` 또는 `거절` 버튼을 눌러 주세요. 이 메시지에 같은 말로 답장해도 됩니다.",
       "취소하려면 `취소`라고 답장하세요.",
     ].join("\n");
   }
@@ -450,7 +473,31 @@ export class DiscordQuestionRouter {
       this.timeoutMs,
       (content) => parseForm(fields, content),
       CANCELLED_FORM,
+      fields.length === 0,
     );
+  }
+
+  handleButton(reply: DiscordQuestionButtonReply): string | undefined {
+    const content =
+      reply.customId === "codex-question:accept"
+        ? "승인"
+        : reply.customId === "codex-question:decline"
+          ? "거절"
+          : undefined;
+    if (content === undefined) return undefined;
+    const key = cardKey(reply.channelId, reply.messageId);
+    const pending = this.cards.get(key);
+    if (pending === undefined) {
+      return this.closedCards.has(key) ? "이미 종료된 질문입니다." : undefined;
+    }
+    if (!pending.confirmation) return undefined;
+    return this.handleReply({
+      channelId: reply.channelId,
+      replyToMessageId: reply.messageId,
+      authorId: reply.authorId,
+      ...(reply.currentOwnerId === undefined ? {} : { currentOwnerId: reply.currentOwnerId }),
+      content,
+    });
   }
 
   handleReply(reply: DiscordQuestionReply): string | undefined {
@@ -494,6 +541,7 @@ export class DiscordQuestionRouter {
     timeoutMs: number,
     parse: (content: string) => Result | undefined,
     cancelled: Result,
+    confirmation = false,
   ): Promise<Result> {
     const key = requestKey(id);
     if (
@@ -508,6 +556,7 @@ export class DiscordQuestionRouter {
       const pending: PendingQuestion = {
         key,
         threadId,
+        confirmation,
         answer: (text) => {
           const response = parse(text);
           if (response === undefined) return false;
@@ -528,10 +577,14 @@ export class DiscordQuestionRouter {
     content: string,
   ): Promise<void> {
     try {
-      const receipt = await this.options.sendQuestion(origin, content);
+      const receipt = await (pending.confirmation
+        ? this.options.sendQuestion(origin, content, CONFIRMATION_BUTTONS)
+        : this.options.sendQuestion(origin, content));
       const key = cardKey(origin.channelId, receipt.id);
+      pending.card = { channelId: origin.channelId, messageId: receipt.id };
       if (this.pending.get(pending.key) !== pending) {
         this.remember(key);
+        this.clearControls(pending);
         return;
       }
       pending.cardKey = key;
@@ -550,6 +603,13 @@ export class DiscordQuestionRouter {
       this.remember(pending.cardKey);
     }
     if (cancel) pending.cancel();
+    this.clearControls(pending);
+  }
+
+  private clearControls(pending: PendingQuestion): void {
+    if (!pending.confirmation || pending.card === undefined) return;
+    const { channelId, messageId } = pending.card;
+    void this.options.clearQuestionControls?.(channelId, messageId).catch(() => undefined);
   }
 
   private remember(key: string): void {

@@ -281,7 +281,8 @@ export interface DiscordGatewayAdapterOptions {
   readonly runtime: DiscordAgentRuntime;
   readonly manager: DiscordAgentManager;
   readonly approval: Pick<ApprovalRouter, "handleInteraction">;
-  readonly questions?: Pick<DiscordQuestionRouter, "handleReply">;
+  readonly questions?: Pick<DiscordQuestionRouter, "handleReply"> &
+    Partial<Pick<DiscordQuestionRouter, "handleButton">>;
   readonly resolveApprovalSource?: (
     notice: ApprovalNotice,
   ) => Promise<Pick<TurnProgressSource, "channelId" | "messageId"> | undefined>;
@@ -1092,6 +1093,17 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
   async handleButton(event: DiscordButtonEvent): Promise<void> {
     try {
       const { bot, policy } = await this.snapshot();
+      const questionResponse = this.options.questions?.handleButton?.({
+        customId: event.customId,
+        messageId: event.messageId,
+        channelId: event.channelId,
+        authorId: event.userId,
+        currentOwnerId: bot.ownerUserId,
+      });
+      if (questionResponse !== undefined) {
+        await event.respond(questionResponse);
+        return;
+      }
       const parsed = this.parseApprovalButton(event.customId);
       const pending = parsed === undefined ? undefined : this.pendingApprovals.get(parsed.baseId);
       if (

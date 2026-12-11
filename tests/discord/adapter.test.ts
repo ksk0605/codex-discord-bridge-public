@@ -1419,6 +1419,32 @@ describe("DiscordGatewayAdapter", () => {
     expect(context.runtime.enqueue).toHaveBeenCalledOnce();
   });
 
+  it("routes question button clicks with the current owner and exact card", async () => {
+    const handleButton = vi.fn((): string | undefined => "답변을 접수했습니다.");
+    const context = fixture(document(), undefined, undefined, {
+      questions: { handleReply: vi.fn(), handleButton },
+    });
+    const respond = vi.fn(async () => undefined);
+    await context.adapter.handleButton({
+      customId: "codex-question:accept",
+      messageId: MESSAGE,
+      channelId: DM,
+      userId: OWNER,
+      location: "dm",
+      respond,
+    });
+    expect(handleButton).toHaveBeenCalledExactlyOnceWith({
+      customId: "codex-question:accept",
+      messageId: MESSAGE,
+      channelId: DM,
+      authorId: OWNER,
+      currentOwnerId: OWNER,
+    });
+    expect(respond).toHaveBeenCalledWith("답변을 접수했습니다.");
+    expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+    expect(context.runtime.enqueue).not.toHaveBeenCalled();
+  });
+
   it("removes controls when Codex resolves the matching approval", async () => {
     const context = fixture(document(), undefined, undefined, { approvalChannelId: CATEGORY });
     const notice = {

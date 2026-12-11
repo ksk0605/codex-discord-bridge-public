@@ -661,11 +661,15 @@ export async function createProductionAgentComponent(
         });
   const questions = new DiscordQuestionRouter({
     ownerId: context.bot.ownerUserId,
-    sendQuestion: (source, content) =>
+    sendQuestion: (source, content, buttons) =>
       transport.sendMessage(source.channelId, {
         content,
         replyToMessageId: source.messageId,
+        ...(buttons === undefined ? {} : { buttons }),
       }),
+    clearQuestionControls: async (channelId, messageId) => {
+      await transport.clearApprovalControls?.(channelId, messageId);
+    },
   });
   const resolveQuestionSource = async (threadId: string, turnId?: string | null) => {
     const record = bindingRecord(await registry.read(), context.binding.id);

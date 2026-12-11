@@ -30,3 +30,15 @@
 - `npm run check`, `npm run build`, `git diff --check`: passed.
 - Review: existing source/channel/owner binding, cancellation and expiry remain in place; no automatic or persistent grant is introduced.
 - Live CUA approval and actual Chrome read remain pending the admin-only rollout.
+
+
+## Live verification and button follow-up
+- The real Chrome elicitation was posted to Discord after the admin restart. It waited for input instead of immediately cancelling.
+- The owner sent plain `승인` messages twice; neither referenced the approval card, so both pending requests expired without granting access.
+- Add card-local approve/decline buttons for empty confirmations. Keep explicit reply support. Do not infer approval from ordinary conversation messages.
+- Bind clicks to the existing pending card, channel, configured owner and live owner. Reject unknown actions, ordinary-question cards, expired or replayed clicks. No persistent grant.
+- Remove controls after resolution, cancellation or expiry, including late delivery; clearing failures do not change the approval result.
+- Route the actual Discord button event through the same question router before the separate command-approval handler.
+- Red/green regression: 8 failures before implementation; focused 90 tests passed afterward.
+- `npm run check`, `npm run build`, `git diff --check`: passed. Full suite: 49 files, 1,288 tests passed.
+- Live button delivery and an approved Chrome read remain pending the next admin-only idle restart.
