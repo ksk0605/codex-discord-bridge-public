@@ -30,6 +30,35 @@ async function settle<T>(promise: Promise<T>) {
 }
 
 describe("ApprovalRouter", () => {
+  it("exposes a command session choice and accepts it only from the owner", async () => {
+    const fake = port();
+    const router = new ApprovalRouter({
+      ownerId: "owner-1",
+      approverIds: ["delegate"],
+      discord: fake.port,
+    });
+    const pending = router.register({
+      id: "session",
+      method: "item/commandExecution/requestApproval",
+      params: { ...commandParams, availableDecisions: ["accept", "acceptForSession", "decline"] },
+    });
+    await vi.waitFor(() => expect(fake.send).toHaveBeenCalledOnce());
+    expect(fake.notices[0]).toMatchObject({ canAllowSession: true });
+    const click = {
+      requestId: "session",
+      messageId: "message-1",
+      userId: "owner-1",
+      action: "allow-session" as const,
+    };
+    expect(router.handleInteraction({ ...click, userId: "delegate" })).toBe(false);
+    expect(router.handleInteraction(click)).toBe("acceptForSession");
+    await expect(pending).resolves.toEqual({
+      id: "session",
+      result: { decision: "acceptForSession" },
+    });
+    expect(router.handleInteraction(click)).toBe(false);
+  });
+
   it("renders command and cwd without shell interpretation", async () => {
     const fake = port();
     const router = new ApprovalRouter({ ownerId: "owner-1", discord: fake.port });

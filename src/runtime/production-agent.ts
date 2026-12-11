@@ -765,7 +765,7 @@ export async function createProductionAgentComponent(
         : {
             handleInteraction: (interaction) => {
               if (
-                interaction.action !== "allow-future" &&
+                (interaction.action === "allow" || interaction.action === "deny") &&
                 guardian.handleInteraction({ ...interaction, action: interaction.action })
               )
                 return interaction.action === "deny" ? "decline" : "accept";

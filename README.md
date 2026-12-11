@@ -275,6 +275,14 @@ Generate an SSM-backed systemd unit with `--credential-store ssm`. Existing SSM 
 set `CODEX_DISCORD_CREDENTIAL_STORE=ssm` for every bridge command and regenerate their unit; AWS
 environment variables alone never select SSM.
 
+## Scoped approval buttons
+
+Discord approval choices come from the active Codex/MCP request. Only the bot owner can select session or persistent grants; ordinary one-time approvals retain the existing approver policy.
+
+- Computer Use app confirmation: when native `_meta.persist` offers it, **이 세션 동안 허용** returns `persist: session`, and **항상 허용(이 앱)** returns `persist: always`. The named app and any warning subtitle appear on the card. Persistence and revocation belong to Computer Use/ChatGPT, not a bridge allowlist. Ordinary forms and requests without an explicit app/persistence offer retain approve/decline only.
+- Command approval: **항상 허용(이 세션)** sends the offered `acceptForSession` (or legacy exec `approved_for_session`). It lasts only for Codex's session-scoped approval cache. **항상 허용(명령 규칙)** sends the exact offered execpolicy amendment shown on the card; the matching command-prefix rule persists across sessions and can be removed from Codex's saved execution rules. Hidden/truncated scopes, extra permission grants and network-policy requests are not extended into session approval by this UI.
+- Buttons require the exact live request/card/channel and current owner. Expired or previously used cards cannot grant access. The bridge never clicks its own cards or replays a past approval automatically. Changing the browser manually still pauses Computer Use independently of app approval.
+
 ## License
 
 [MIT](LICENSE)

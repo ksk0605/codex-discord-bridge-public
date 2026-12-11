@@ -1761,6 +1761,13 @@ async function checkInteractiveResponses(bundleDirectory: string): Promise<void>
     [removed("action"), replaced("approve", "action")],
     "MCP elicitation response",
   );
+  for (const persist of ["session", "always"]) {
+    assertAccepts(
+      elicitation,
+      { action: "accept", content: {}, _meta: { persist } },
+      "MCP elicitation persistence",
+    );
+  }
   assertAccepts(elicitation, { action: "decline", content: null }, "MCP elicitation response");
   assertAccepts(elicitation, { action: "cancel", content: null }, "MCP elicitation response");
 }

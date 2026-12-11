@@ -351,7 +351,8 @@ function fixture(
     handleInteraction: vi.fn(
       (
         _input: ApprovalInteraction,
-      ): "accept" | "decline" | "acceptWithExecpolicyAmendment" | false => "accept",
+      ): "accept" | "acceptForSession" | "decline" | "acceptWithExecpolicyAmendment" | false =>
+        "accept",
     ),
   };
   const attachmentStore = {
@@ -1547,6 +1548,77 @@ describe("DiscordGatewayAdapter", () => {
     });
   });
 
+  it("never displays a session grant with a truncated command scope", async () => {
+    const context = fixture();
+    const command = `git show ${"a".repeat(700)}`;
+    await context.adapter.sendApproval({
+      ownerId: OWNER,
+      requestId: 99,
+      method: "item/commandExecution/requestApproval",
+      threadId: "t".repeat(256),
+      turnId: "u".repeat(256),
+      itemId: "i".repeat(256),
+      command,
+      cwd: "/repo",
+      canAllowSession: true,
+      execpolicyAmendment: ["git", "show", "a".repeat(700)],
+      actions: ["allow", "deny"],
+    });
+    const card = context.transport.direct[0];
+    if (card?.buttons?.some((b) => b.customId.endsWith(":allow-session"))) {
+      expect(card.content).toContain(command);
+      expect(card.content).toContain("/repo");
+    }
+    expect(card?.content.length).toBeLessThanOrEqual(1900);
+  });
+
+  it("renders scoped session approval and refuses forged or delegated persistent clicks", async () => {
+    const context = fixture(document(), undefined, undefined, {
+      approvalChannelId: CATEGORY,
+      approverIds: [USER],
+    });
+    const messageId = await context.adapter.sendApproval({
+      ownerId: OWNER,
+      requestId: 98,
+      method: "item/commandExecution/requestApproval",
+      threadId: "t",
+      turnId: "u",
+      itemId: "i",
+      command: "git status",
+      cwd: "/repo",
+      canAllowSession: true,
+      actions: ["allow", "deny"],
+    });
+    const card = context.transport.sent[0];
+    const customId = card?.buttons?.find((b) => b.customId.endsWith(":allow-session"))?.customId;
+    expect(customId).toBeDefined();
+    expect(card?.content).toContain("세션");
+    if (!customId) throw new Error("Missing session button");
+    const click = {
+      customId,
+      messageId,
+      channelId: CATEGORY,
+      location: "guild" as const,
+      guildId: GUILD,
+      userId: OWNER,
+      respond: vi.fn(async () => undefined),
+    };
+    await context.adapter.handleButton({ ...click, userId: USER });
+    await context.adapter.handleButton({ ...click, channelId: CHANNEL });
+    expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+    context.approval.handleInteraction.mockReturnValueOnce("acceptForSession");
+    await context.adapter.handleButton(click);
+    expect(context.approval.handleInteraction).toHaveBeenCalledExactlyOnceWith({
+      requestId: 98,
+      messageId,
+      userId: OWNER,
+      action: "allow-session",
+    });
+    expect(click.respond).toHaveBeenLastCalledWith(expect.stringContaining("세션"));
+    await context.adapter.handleButton(click);
+    expect(context.approval.handleInteraction).toHaveBeenCalledOnce();
+  });
+
   it("shows the exact persistent rule and accepts the button only from the owner", async () => {
     const context = fixture();
     const command = ["cp", "/tmp/source", "/tmp/destination"];
@@ -1811,7 +1883,7 @@ describe("DiscordGatewayAdapter", () => {
 });
 
 describe("DiscordJsGatewayTransport", () => {
-  it.each(["accept", "decline"] as const)(
+  it.each(["accept", "decline", "session", "always"] as const)(
     "delivers a real confirmation component click through the gateway and router: %s",
     async (action) => {
       const send = vi.fn(async (_payload: unknown) => ({ id: PROGRESS_MESSAGE, guildId: GUILD }));
@@ -1839,6 +1911,12 @@ describe("DiscordJsGatewayTransport", () => {
           mode: "form",
           message: 'Allow Computer Use to use "Google Chrome"?',
           requestedSchema: { type: "object", properties: {} },
+          _meta: {
+            codex_approval_kind: "mcp_tool_call",
+            connector_id: "computer-use",
+            persist: ["session", "always"],
+            tool_params: { app: "com.google.Chrome" },
+          },
         },
         { channelId: CHANNEL, messageId: MESSAGE },
       );
@@ -1875,8 +1953,9 @@ describe("DiscordJsGatewayTransport", () => {
         emitter.emit(Events.InteractionCreate, { ...click, user: { id: OWNER } });
         await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(2));
         await expect(response).resolves.toEqual({
-          action,
-          content: action === "accept" ? {} : null,
+          action: action === "decline" ? "decline" : "accept",
+          content: action === "decline" ? null : {},
+          ...(action === "session" || action === "always" ? { _meta: { persist: action } } : {}),
         });
         expect(context.approval.handleInteraction).not.toHaveBeenCalled();
         expect(context.runtime.enqueue).not.toHaveBeenCalled();

@@ -37,7 +37,7 @@ export interface DiscordQuestionReply {
 export interface DiscordQuestionButton {
   readonly customId: string;
   readonly label: string;
-  readonly style: "success" | "danger";
+  readonly style: "success" | "danger" | "secondary";
 }
 
 export interface DiscordQuestionButtonReply {
@@ -49,7 +49,7 @@ export interface DiscordQuestionButtonReply {
 }
 
 export const QUESTION_BUTTON_PREFIX = "codex-question:";
-const CONFIRMATION_BUTTONS: readonly DiscordQuestionButton[] = [
+const CONFIRMATION_BUTTONS: readonly [DiscordQuestionButton, DiscordQuestionButton] = [
   { customId: `${QUESTION_BUTTON_PREFIX}accept`, label: "승인", style: "success" },
   { customId: `${QUESTION_BUTTON_PREFIX}decline`, label: "거절", style: "danger" },
 ];
@@ -71,6 +71,7 @@ interface PendingQuestion {
   cardKey?: string;
   card?: DiscordQuestionOrigin;
   readonly confirmation: boolean;
+  readonly buttons?: readonly DiscordQuestionButton[];
   readonly answer: (content: string) => boolean;
   readonly cancel: () => void;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -346,11 +347,76 @@ function formFields(value: unknown): FormField[] | undefined {
   return result;
 }
 
-function formText(intro: string, fields: readonly FormField[]): string {
+interface AppPersistence {
+  readonly app: string;
+  readonly scopes: readonly ("session" | "always")[];
+  readonly subtitle?: string;
+}
+
+function appPersistence(params: McpServerElicitationRequestParams): AppPersistence | undefined {
+  const meta = objectValue(params._meta);
+  const app = objectValue(meta?.tool_params)?.app;
+  if (
+    meta?.codex_approval_kind !== "mcp_tool_call" ||
+    meta.connector_id !== "computer-use" ||
+    typeof app !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/u.test(app) ||
+    !Array.isArray(meta.persist) ||
+    meta.persist.length === 0 ||
+    meta.persist.length > 2 ||
+    meta.persist.some((scope) => scope !== "session" && scope !== "always")
+  )
+    return undefined;
+  const subtitle = meta.subtitle;
+  if (subtitle != null && (typeof subtitle !== "string" || publicText(subtitle, 400) !== subtitle))
+    return undefined;
+  return {
+    app,
+    scopes: [...new Set(meta.persist as ("session" | "always")[])],
+    ...(typeof subtitle === "string" ? { subtitle } : {}),
+  };
+}
+
+function confirmationButtons(persistence?: AppPersistence): readonly DiscordQuestionButton[] {
+  if (persistence === undefined) return CONFIRMATION_BUTTONS;
+  return [
+    CONFIRMATION_BUTTONS[0],
+    ...persistence.scopes.map(
+      (scope): DiscordQuestionButton => ({
+        customId: `${QUESTION_BUTTON_PREFIX}${scope}`,
+        label: scope === "always" ? "항상 허용(이 앱)" : "이 세션 동안 허용",
+        style: "secondary",
+      }),
+    ),
+    CONFIRMATION_BUTTONS[1],
+  ];
+}
+
+function formText(
+  intro: string,
+  fields: readonly FormField[],
+  persistence?: AppPersistence,
+): string {
   if (fields.length === 0) {
     return [
       publicText(intro, 400),
-      "아래 `승인` 또는 `거절` 버튼을 눌러 주세요. 이 메시지에 같은 말로 답장해도 됩니다.",
+      ...(persistence === undefined
+        ? []
+        : [
+            `허용 대상 앱: ${persistence.app}`,
+            ...(persistence.subtitle ? [persistence.subtitle] : []),
+            ...(persistence.scopes.includes("session")
+              ? ["이 세션 동안 허용: 현재 Computer Use 세션에서 이 앱 사용을 허용합니다."]
+              : []),
+            ...(persistence.scopes.includes("always")
+              ? [
+                  "항상 허용(이 앱): Computer Use가 이 앱의 사용 승인을 저장합니다. ChatGPT의 Computer Use 설정에서 해제할 수 있습니다.",
+                ]
+              : []),
+          ]),
+      persistence === undefined
+        ? "아래 `승인` 또는 `거절` 버튼을 눌러 주세요. 이 메시지에 같은 말로 답장해도 됩니다."
+        : "아래에서 허용 범위를 선택하거나 `거절`을 눌러 주세요.",
       "취소하려면 `취소`라고 답장하세요.",
     ].join("\n");
   }
@@ -389,8 +455,13 @@ function formValue(field: FormField, value: unknown): value is Scalar {
 function parseForm(
   fields: readonly FormField[],
   content: string,
+  persistence?: AppPersistence,
 ): McpServerElicitationResult | undefined {
   if (fields.length === 0) {
+    const persist =
+      content === "이 세션 동안 허용" ? "session" : content === "항상 허용" ? "always" : undefined;
+    if (persist !== undefined && persistence?.scopes.includes(persist))
+      return { action: "accept", content: {}, _meta: { persist } };
     if (content === "승인") return { action: "accept", content: {} };
     if (content === "거절") return { action: "decline", content: null };
     return undefined;
@@ -466,15 +537,17 @@ export class DiscordQuestionRouter {
     ) {
       return Promise.resolve(CANCELLED_FORM);
     }
+    const persistence = fields.length === 0 ? appPersistence(params) : undefined;
     return this.ask(
       id,
       params.threadId,
       origin,
-      formText(params.message, fields),
+      formText(params.message, fields, persistence),
       this.timeoutMs,
-      (content) => parseForm(fields, content),
+      (content) => parseForm(fields, content, persistence),
       CANCELLED_FORM,
       fields.length === 0,
+      fields.length === 0 ? confirmationButtons(persistence) : undefined,
     );
   }
 
@@ -482,16 +555,24 @@ export class DiscordQuestionRouter {
     const content =
       reply.customId === `${QUESTION_BUTTON_PREFIX}accept`
         ? "승인"
-        : reply.customId === `${QUESTION_BUTTON_PREFIX}decline`
-          ? "거절"
-          : undefined;
+        : reply.customId === `${QUESTION_BUTTON_PREFIX}session`
+          ? "이 세션 동안 허용"
+          : reply.customId === `${QUESTION_BUTTON_PREFIX}always`
+            ? "항상 허용"
+            : reply.customId === `${QUESTION_BUTTON_PREFIX}decline`
+              ? "거절"
+              : undefined;
     if (content === undefined) return undefined;
     const key = cardKey(reply.channelId, reply.messageId);
     const pending = this.cards.get(key);
     if (pending === undefined) {
       return this.closedCards.has(key) ? "이미 종료된 질문입니다." : undefined;
     }
-    if (!pending.confirmation) return undefined;
+    if (
+      !pending.confirmation ||
+      !pending.buttons?.some((button) => button.customId === reply.customId)
+    )
+      return undefined;
     return this.handleReply({
       channelId: reply.channelId,
       replyToMessageId: reply.messageId,
@@ -543,6 +624,7 @@ export class DiscordQuestionRouter {
     parse: (content: string) => Result | undefined,
     cancelled: Result,
     confirmation = false,
+    buttons?: readonly DiscordQuestionButton[],
   ): Promise<Result> {
     const key = requestKey(id);
     if (
@@ -558,6 +640,7 @@ export class DiscordQuestionRouter {
         key,
         threadId,
         confirmation,
+        ...(buttons === undefined ? {} : { buttons }),
         answer: (text) => {
           const response = parse(text);
           if (response === undefined) return false;
@@ -579,7 +662,7 @@ export class DiscordQuestionRouter {
   ): Promise<void> {
     try {
       const receipt = await (pending.confirmation
-        ? this.options.sendQuestion(origin, content, CONFIRMATION_BUTTONS)
+        ? this.options.sendQuestion(origin, content, pending.buttons)
         : this.options.sendQuestion(origin, content));
       const key = cardKey(origin.channelId, receipt.id);
       pending.card = { channelId: origin.channelId, messageId: receipt.id };

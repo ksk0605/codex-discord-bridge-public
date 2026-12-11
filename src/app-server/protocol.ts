@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { redactDiscordSecrets } from "../discord/format.js";
 
 export const RequestIdSchema = z.union([z.string(), z.number().int().safe()]);
 export type RequestId = z.infer<typeof RequestIdSchema>;
@@ -1058,6 +1059,10 @@ export const McpServerElicitationResultSchema = z
   .object({
     action: z.enum(["accept", "decline", "cancel"]),
     content: z.unknown().optional(),
+    _meta: z
+      .object({ persist: z.enum(["session", "always"]) })
+      .strict()
+      .optional(),
   })
   .strict();
 export type McpServerElicitationResult = z.output<typeof McpServerElicitationResultSchema>;
@@ -1122,6 +1127,7 @@ export function isApprovalRequestMethod(method: string): method is ApprovalReque
 }
 export const MvpApprovalActionSchema = z.enum([
   "accept",
+  "acceptForSession",
   "acceptWithExecpolicyAmendment",
   "decline",
 ]);
@@ -1138,6 +1144,8 @@ export function approvalActionForResponse(response: unknown): MvpApprovalAction 
   if (ExecpolicyAmendmentDecisionSchema.safeParse(result.decision).success) {
     return "acceptWithExecpolicyAmendment";
   }
+  if (result.decision === "acceptForSession" || result.decision === "approved_for_session")
+    return "acceptForSession";
   return result.decision === "accept" || result.decision === "approved" ? "accept" : "decline";
 }
 
@@ -1171,6 +1179,46 @@ export function offeredExecpolicyAmendment(request: CommandApprovalParams) {
   );
 }
 
+// Session decisions are offered only when their exact command scope can be shown.
+export function canApproveCommandForSession(
+  method: ApprovalRequestMethod,
+  request: unknown,
+): boolean {
+  if (method !== "item/commandExecution/requestApproval" && method !== "execCommandApproval")
+    return false;
+  const parsed = serverRequestSchemas[method].params.safeParse(request);
+  if (!parsed.success) return false;
+  const params = parsed.data;
+  // Legacy argv is displayed with a 512-character per-argument limit.
+  if (Array.isArray(params.command) && params.command.some((arg) => arg.length > 512)) return false;
+  if ("availableDecisions" in params || method === "item/commandExecution/requestApproval") {
+    const current = params as CommandApprovalParams;
+    if (
+      !current.availableDecisions?.includes("acceptForSession") ||
+      (current.kind !== undefined && current.kind !== "command") ||
+      current.additionalPermissions != null ||
+      current.networkApprovalContext != null ||
+      current.proposedNetworkPolicyAmendments != null
+    )
+      return false;
+  }
+  const command =
+    typeof params.command === "string"
+      ? params.command
+      : Array.isArray(params.command)
+        ? JSON.stringify(params.command)
+        : "";
+  const cwd = params.cwd ?? "";
+  return (
+    command.trim().length > 0 &&
+    cwd.length > 0 &&
+    command.length + cwd.length <= 900 &&
+    !/[\p{Cc}\p{Cf}]/u.test(command + cwd) &&
+    redactDiscordSecrets(command) === command &&
+    redactDiscordSecrets(cwd) === cwd
+  );
+}
+
 export function commandApprovalResponse(
   id: RequestId,
   request: CommandApprovalParams,
@@ -1180,6 +1228,13 @@ export function commandApprovalResponse(
   const parsedRequest = CommandApprovalParamsSchema.safeParse(request);
   if (!parsedRequest.success) return currentApprovalResponse(id, "decline");
   const safeRequest = parsedRequest.data;
+  if (action === "acceptForSession")
+    return currentApprovalResponse(
+      id,
+      canApproveCommandForSession("item/commandExecution/requestApproval", safeRequest)
+        ? "acceptForSession"
+        : "decline",
+    );
   if (action === "acceptWithExecpolicyAmendment") {
     const decision = offeredExecpolicyAmendment(safeRequest);
     return decision === undefined
@@ -1225,6 +1280,10 @@ export function approvalResponseForRequest<Method extends ApprovalRequestMethod>
         : permissionDeclinedResponse(id);
     }
     case "execCommandApproval":
+      if (action.success && action.data === "acceptForSession")
+        return canApproveCommandForSession(method, request)
+          ? legacyApprovalResponse(id, "approved_for_session")
+          : legacyDeniedResponse(id);
       return accepts ? legacyApprovalResponse(id, "approved") : legacyDeniedResponse(id);
     case "applyPatchApproval": {
       const patch = request as ServerRequestParams<"applyPatchApproval">;

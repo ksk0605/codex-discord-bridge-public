@@ -36,6 +36,154 @@ const reply = (content: string) => ({
 afterEach(() => vi.useRealTimers());
 
 describe("Discord question router", () => {
+  it.each(["session", "always"] as const)(
+    "relays only the offered Computer Use %s choice after the exact owner's click",
+    async (scope) => {
+      const { router, sendQuestion } = setup();
+      const request = {
+        serverName: "cua_repl",
+        threadId: "thread",
+        mode: "form" as const,
+        message: 'Allow Computer Use to use "Google Chrome"?',
+        requestedSchema: { type: "object", properties: {} },
+        _meta: {
+          codex_approval_kind: "mcp_tool_call",
+          connector_id: "computer-use",
+          persist: ["session", "always"],
+          tool_params: { app: "com.google.Chrome" },
+        },
+      };
+      const response = router.requestElicitation(91, request, origin);
+      let settled = false;
+      void response.then(() => {
+        settled = true;
+      });
+      await vi.waitFor(() => expect(sendQuestion).toHaveBeenCalledOnce());
+      expect(sendQuestion).toHaveBeenCalledWith(
+        origin,
+        expect.stringContaining("com.google.Chrome"),
+        expect.arrayContaining([
+          expect.objectContaining({
+            customId: `codex-question:${scope}`,
+            label: expect.stringContaining(scope === "always" ? "항상 허용" : "세션"),
+          }),
+        ]),
+      );
+      const click = {
+        channelId: origin.channelId,
+        messageId: promptId,
+        authorId: ownerId,
+        customId: `codex-question:${scope}`,
+      };
+      router.handleButton({ ...click, authorId: "another" });
+      router.handleButton({ ...click, currentOwnerId: "changed" });
+      router.handleButton({ ...click, messageId: "wrong" });
+      router.handleButton({ ...click, channelId: "wrong" });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      router.handleButton(click);
+      await expect(response).resolves.toEqual({
+        action: "accept",
+        content: {},
+        _meta: { persist: scope },
+      });
+      expect(router.handleButton(click)).toBe("이미 종료된 질문입니다.");
+      // Bridge does not remember or replay the choice for a subsequent request.
+      const next = router.requestElicitation(92, request, origin);
+      await vi.waitFor(() => expect(sendQuestion).toHaveBeenCalledTimes(2));
+      router.cancelAll();
+      await expect(next).resolves.toEqual({ action: "cancel", content: null });
+    },
+  );
+
+  it.each([
+    undefined,
+    {
+      codex_approval_kind: "mcp_tool_call",
+      connector_id: "computer-use",
+      persist: ["session"],
+      tool_params: { app: "com.google.Chrome" },
+    },
+    { codex_approval_kind: "mcp_tool_call", connector_id: "computer-use", persist: ["always"] },
+    {
+      codex_approval_kind: "mcp_tool_call",
+      connector_id: "other",
+      persist: ["always"],
+      tool_params: { app: "com.google.Chrome" },
+    },
+  ])(
+    "never invents a permanent choice when not explicitly offered for a named app",
+    async (meta) => {
+      const { router, sendQuestion } = setup();
+      const response = router.requestElicitation(
+        93,
+        {
+          serverName: "cua_repl",
+          threadId: "thread",
+          mode: "form",
+          message: "App approval",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: meta,
+        },
+        origin,
+      );
+      await vi.waitFor(() => expect(sendQuestion).toHaveBeenCalledOnce());
+      expect(sendQuestion).not.toHaveBeenCalledWith(
+        origin,
+        expect.anything(),
+        expect.arrayContaining([expect.objectContaining({ customId: "codex-question:always" })]),
+      );
+      router.handleButton({
+        channelId: origin.channelId,
+        messageId: promptId,
+        authorId: ownerId,
+        customId: "codex-question:always",
+      });
+      router.cancelAll();
+      await expect(response).resolves.toEqual({ action: "cancel", content: null });
+    },
+  );
+
+  it("rejects a persistent click after expiry and preserves a warning subtitle", async () => {
+    vi.useFakeTimers();
+    const sent = vi.fn(async () => ({ id: promptId }));
+    const router = new DiscordQuestionRouter({ ownerId, sendQuestion: sent, timeoutMs: 10 });
+    const response = router.requestElicitation(
+      94,
+      {
+        serverName: "cua_repl",
+        threadId: "t",
+        mode: "form",
+        message: "App approval",
+        requestedSchema: { type: "object", properties: {} },
+        _meta: {
+          codex_approval_kind: "mcp_tool_call",
+          connector_id: "computer-use",
+          persist: ["always"],
+          tool_params: { app: "com.google.Chrome" },
+          subtitle: "This app can access private documents.",
+        },
+      },
+      origin,
+    );
+    await Promise.resolve();
+    expect(sent).toHaveBeenCalledWith(
+      origin,
+      expect.stringContaining("This app can access private documents."),
+      expect.anything(),
+    );
+    await vi.advanceTimersByTimeAsync(11);
+    expect(
+      router.handleButton({
+        channelId: origin.channelId,
+        messageId: promptId,
+        authorId: ownerId,
+        customId: "codex-question:always",
+      }),
+    ).toBe("이미 종료된 질문입니다.");
+    await expect(response).resolves.toEqual({ action: "cancel", content: null });
+  });
+
   it("routes the choice to the originating conversation and sends the original option label", async () => {
     const { router, sendQuestion } = setup();
     const response = router.requestUserInput(1, params, origin);

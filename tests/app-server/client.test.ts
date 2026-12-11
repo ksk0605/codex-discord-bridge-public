@@ -10,6 +10,7 @@ import {
   legacyDeniedResponse,
   permissionGrantResponse,
 } from "../../src/app-server/protocol.js";
+import { DiscordQuestionRouter } from "../../src/discord/question-router.js";
 import { BridgeError } from "../../src/domain/errors.js";
 import { FakeAppServer } from "../fixtures/fake-app-server.js";
 
@@ -159,6 +160,69 @@ describe("AppServerClient", () => {
     await expect(server.waitForMessage((message) => message.id === "approval-1")).resolves.toEqual(
       currentApprovalResponse("approval-1", "accept"),
     );
+  });
+
+  it("serializes an owner's native MCP persistent choice without dropping response metadata", async () => {
+    const { client, server } = createClient();
+    const sent = vi.fn(async () => ({ id: "card" }));
+    const router = new DiscordQuestionRouter({ ownerId: "owner", sendQuestion: sent });
+    client.handleRequest("mcpServer/elicitation/request", (params, { id }) =>
+      router.requestElicitation(id, params, { channelId: "channel", messageId: "source" }),
+    );
+    server.send({
+      id: "native-persist",
+      method: "mcpServer/elicitation/request",
+      params: {
+        serverName: "cua_repl",
+        threadId: "t",
+        mode: "openai/form",
+        message: "Allow Chrome?",
+        requestedSchema: { type: "object", properties: {} },
+        _meta: {
+          codex_approval_kind: "mcp_tool_call",
+          connector_id: "computer-use",
+          persist: ["session", "always"],
+          tool_params: { app: "com.google.Chrome" },
+        },
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(sent).toHaveBeenCalledOnce());
+      router.handleButton({
+        channelId: "channel",
+        messageId: "card",
+        authorId: "owner",
+        customId: "codex-question:always",
+      });
+      await expect(server.waitForMessage((m) => m.id === "native-persist")).resolves.toEqual({
+        id: "native-persist",
+        result: { action: "accept", content: {}, _meta: { persist: "always" } },
+      });
+    } finally {
+      router.cancelAll();
+    }
+  });
+
+  it("serializes offered command session decisions through the request-aware boundary", async () => {
+    const { client, server } = createClient();
+    client.handleApprovalRequest("item/commandExecution/requestApproval", () => "acceptForSession");
+    server.send({
+      id: "command-session",
+      method: "item/commandExecution/requestApproval",
+      params: {
+        startedAtMs: 1,
+        threadId: "t",
+        turnId: "u",
+        itemId: "i",
+        command: "git status",
+        cwd: "/repo",
+        availableDecisions: ["accept", "acceptForSession"],
+      },
+    });
+    await expect(server.waitForMessage((m) => m.id === "command-session")).resolves.toEqual({
+      id: "command-session",
+      result: { decision: "acceptForSession" },
+    });
   });
 
   it("routes typed input and MCP elicitation requests to generic handlers with request identity", async () => {

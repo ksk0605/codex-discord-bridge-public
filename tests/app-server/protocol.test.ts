@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import * as protocolChecker from "../../src/app-server/check-protocol.js";
 import {
+  approvalResponseForRequest,
   clientRequestSchemas,
   commandApprovalResponse,
   ErrorResponseEnvelopeSchema,
@@ -228,6 +229,72 @@ describe("App Server protocol", () => {
         ...change,
       }).success,
     ).toBe(false);
+  });
+
+  it("preserves native MCP persistence metadata in a validated response", () => {
+    expect(
+      serverRequestSchemas["mcpServer/elicitation/request"].result.parse({
+        action: "accept",
+        content: {},
+        _meta: { persist: "always" },
+      }),
+    ).toEqual({ action: "accept", content: {}, _meta: { persist: "always" } });
+  });
+
+  it("sends command session approval only when offered and representable", () => {
+    const request =
+      serverRequestSchemas["item/commandExecution/requestApproval"].params.parse(commandApproval);
+    expect(
+      approvalResponseForRequest(
+        90,
+        "item/commandExecution/requestApproval",
+        request,
+        "acceptForSession",
+      ),
+    ).toEqual({ id: 90, result: { decision: "acceptForSession" } });
+    for (const change of [
+      { availableDecisions: ["accept"] },
+      { additionalPermissions: { network: { enabled: true } } },
+      { kind: "writeStdin" },
+      { command: "token=private" },
+    ]) {
+      expect(
+        approvalResponseForRequest(
+          91,
+          "item/commandExecution/requestApproval",
+          { ...request, ...change } as never,
+          "acceptForSession",
+        ),
+      ).toEqual({ id: 91, result: { decision: "decline" } });
+    }
+    expect(
+      approvalResponseForRequest(
+        92,
+        "execCommandApproval",
+        {
+          callId: "c",
+          command: ["git", "status"],
+          conversationId: "t",
+          cwd: "/repo",
+          parsedCmd: [],
+        },
+        "acceptForSession",
+      ),
+    ).toEqual({ id: 92, result: { decision: "approved_for_session" } });
+    expect(
+      approvalResponseForRequest(
+        93,
+        "execCommandApproval",
+        {
+          callId: "c",
+          command: ["echo", "a".repeat(600)],
+          conversationId: "t",
+          cwd: "/repo",
+          parsedCmd: [],
+        },
+        "acceptForSession",
+      ),
+    ).toEqual({ id: 93, result: { decision: { denied: { rejection: "Denied in Discord" } } } });
   });
 
   it("fails closed when MVP command approval cannot represent requested privileges", () => {

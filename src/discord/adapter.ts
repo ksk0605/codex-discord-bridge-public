@@ -326,6 +326,7 @@ interface PendingApprovalButton {
   deliveryChannelId?: string;
   readonly expiresAt?: number;
   readonly canAllowFuture: boolean;
+  readonly canAllowSession?: boolean;
 }
 
 const DEFAULT_TYPING_INTERVAL_MS = 8_000;
@@ -584,6 +585,21 @@ function approvalRulePreview(prefix: readonly string[] | undefined): string | un
   if (rendered.length > 1_000) return undefined;
   return [
     "앞으로도 허용: 이 인자 목록으로 시작하는 명령의 실행 규칙을 저장합니다.",
+    "```json",
+    rendered,
+    "```",
+  ].join("\n");
+}
+
+function approvalSessionPreview(notice: ApprovalNotice): string | undefined {
+  if (!notice.canAllowSession || !notice.command || !notice.cwd) return undefined;
+  const raw = JSON.stringify({ command: notice.command, cwd: notice.cwd });
+  if (raw.length > 1_000 || /[\p{Cf}]/u.test(raw) || redactDiscordSecrets(raw) !== raw)
+    return undefined;
+  const rendered = raw.replace(/`/gu, "\\u0060");
+  if (rendered.length > 1_000) return undefined;
+  return [
+    "항상 허용(이 세션): 아래 명령과 같은 세션 승인 범위에 적용됩니다. 새 Codex 세션에서는 다시 묻습니다.",
     "```json",
     rendered,
     "```",
@@ -1111,6 +1127,7 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
         pending === undefined ||
         pending.messageId !== event.messageId ||
         (parsed.action === "allow-future" && !pending.canAllowFuture) ||
+        (parsed.action === "allow-session" && !pending.canAllowSession) ||
         (pending.channelId !== undefined && pending.channelId !== event.channelId) ||
         (pending.expiresAt !== undefined && pending.expiresAt <= this.now())
       ) {
@@ -1131,7 +1148,10 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
             event: accessEvent("approval", event, event.userId, event.customId),
             now: this.now(),
           }).action === "deliver";
-      if (!approvedOwner) {
+      if (
+        !approvedOwner ||
+        ((parsed.action === "allow-session" || parsed.action === "allow-future") && !isOwner)
+      ) {
         await event.respond("이 승인 요청을 처리할 권한이 없습니다.");
         return;
       }
@@ -1154,15 +1174,19 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       }
       void this.clearApprovalControls(event.channelId, event.messageId);
       await event.respond(
-        decision === "acceptWithExecpolicyAmendment"
-          ? "앞으로도 허용할 규칙을 Codex에 전달했습니다."
-          : decision === "accept"
-            ? "승인했습니다."
-            : parsed.action === "deny"
-              ? "거부했습니다."
-              : parsed.action === "allow-future"
-                ? "이 요청은 앞으로도 허용으로 처리되지 않았습니다."
-                : "이 요청은 일회 승인으로 처리되지 않았습니다.",
+        decision === "acceptForSession"
+          ? "현재 Codex 세션 동안 허용하도록 전달했습니다. 세션이 끝나면 다시 승인해야 합니다."
+          : decision === "acceptWithExecpolicyAmendment"
+            ? "앞으로도 허용할 규칙을 Codex에 전달했습니다."
+            : decision === "accept"
+              ? "승인했습니다."
+              : parsed.action === "deny"
+                ? "거부했습니다."
+                : parsed.action === "allow-session"
+                  ? "이 요청은 세션 허용으로 처리되지 않았습니다."
+                  : parsed.action === "allow-future"
+                    ? "이 요청은 앞으로도 허용으로 처리되지 않았습니다."
+                    : "이 요청은 일회 승인으로 처리되지 않았습니다.",
       );
     } catch (error) {
       this.reportError(error);
@@ -1284,10 +1308,16 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
     }
     const baseId = `${APPROVAL_BUTTON_PREFIX}${randomUUID()}`;
     const rule = approvalRulePreview(notice.execpolicyAmendment);
+    const sessionPreview = approvalSessionPreview(notice);
+    const sessionScope =
+      sessionPreview !== undefined && sessionPreview.length + (rule?.length ?? 0) <= 1_400
+        ? sessionPreview
+        : "";
     const pending: PendingApprovalButton = {
       requestId: notice.requestId,
       threadId: notice.threadId,
       canAllowFuture: rule !== undefined,
+      canAllowSession: sessionScope.length > 0,
       ...(notice.expiresAt === undefined ? {} : { expiresAt: notice.expiresAt }),
     };
     this.pendingApprovals.set(baseId, pending);
@@ -1299,23 +1329,30 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       throw new BridgeError("CONFLICT", "The approval request has already been resolved.");
     }
     const botPrefix = `**${this.options.botName}** — `;
+    const scope = [rule, sessionScope].filter(Boolean).join("\n\n");
     const details = approvalText(
       notice,
-      MAX_COMMAND_RESPONSE - botPrefix.length - (rule === undefined ? 0 : rule.length + 2),
+      MAX_COMMAND_RESPONSE - botPrefix.length - scope.length - 2,
     );
     const buttons: DiscordButtonPayload[] = [
       { customId: `${baseId}:allow`, label: "이번만 승인", style: "success" },
     ];
+    if (sessionScope.length > 0)
+      buttons.push({
+        customId: `${baseId}:allow-session`,
+        label: "항상 허용(이 세션)",
+        style: "secondary",
+      });
     if (rule !== undefined) {
       buttons.push({
         customId: `${baseId}:allow-future`,
-        label: "앞으로도 허용",
+        label: "항상 허용(명령 규칙)",
         style: "secondary",
       });
     }
     buttons.push({ customId: `${baseId}:deny`, label: "거부", style: "danger" });
     const payload: DiscordMessagePayload = {
-      content: `${botPrefix}${rule === undefined ? details : `${details}\n\n${rule}`}`,
+      content: `${botPrefix}${scope.length === 0 ? details : `${details}\n\n${scope}`}`,
       ...(source === undefined ? {} : { replyToMessageId: source.messageId }),
       buttons,
     };
@@ -1583,7 +1620,7 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
   private parseApprovalButton(
     customId: string,
   ): { baseId: string; action: ApprovalInteraction["action"] } | undefined {
-    for (const action of ["allow", "allow-future", "deny"] as const) {
+    for (const action of ["allow", "allow-session", "allow-future", "deny"] as const) {
       const suffix = `:${action}`;
       if (customId.startsWith(APPROVAL_BUTTON_PREFIX) && customId.endsWith(suffix)) {
         return { baseId: customId.slice(0, -suffix.length), action };

@@ -1015,6 +1015,7 @@ function validBundle(): Record<string, JsonSchema> {
     "McpServerElicitationRequestResponse.json": objectSchema(["action"], {
       action: { type: "string", enum: ["accept", "decline", "cancel"] },
       content: true,
+      _meta: true,
     }),
     "CommandExecutionRequestApprovalParams.json": commandApprovalParams,
     "CommandExecutionRequestApprovalResponse.json": currentApprovalResponse,
@@ -1864,6 +1865,18 @@ if (process.argv[2] === "--version") {
         answers: { type: "object" },
       });
     }, "user input response");
+  });
+
+  it("requires native MCP persistence response metadata support", async () => {
+    await expectIncompatible((bundle) => {
+      bundle["McpServerElicitationRequestResponse.json"] = {
+        ...objectSchema(["action"], {
+          action: { type: "string", enum: ["accept", "decline", "cancel"] },
+          content: true,
+        }),
+        additionalProperties: false,
+      };
+    }, "MCP elicitation persistence");
   });
 
   it("requires an MCP elicitation response to support declining", async () => {

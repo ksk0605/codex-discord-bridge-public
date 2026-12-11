@@ -2,6 +2,7 @@ import {
   type ApprovalRequestMethod,
   approvalActionForResponse,
   approvalResponseForRequest,
+  canApproveCommandForSession,
   currentApprovalResponse,
   isApprovalRequestMethod,
   legacyDeniedResponse,
@@ -33,6 +34,7 @@ export interface ApprovalNotice {
   readonly network?: { readonly host: string; readonly protocol: string };
   readonly expiresAt?: number;
   readonly execpolicyAmendment?: readonly string[];
+  readonly canAllowSession?: boolean;
   readonly actions: readonly ["allow", "deny"];
 }
 
@@ -44,7 +46,7 @@ export interface ApprovalInteraction {
   readonly requestId: RequestId;
   readonly messageId: string;
   readonly userId: string;
-  readonly action: "allow" | "allow-future" | "deny";
+  readonly action: "allow" | "allow-session" | "allow-future" | "deny";
 }
 
 export interface ApprovalRouterRequest<Method extends string = string> {
@@ -192,10 +194,16 @@ export class ApprovalRouter {
   handleInteraction(interaction: ApprovalInteraction): MvpApprovalAction | false {
     if (!this.approverIds.has(interaction.userId) || interaction.messageId.length > MAX_ID)
       return false;
+    if (
+      (interaction.action === "allow-session" || interaction.action === "allow-future") &&
+      interaction.userId !== this.ownerId
+    )
+      return false;
     const record = this.pending.get(idKey(interaction.requestId));
     if (record === undefined || record.messageId !== interaction.messageId) return false;
     const decisions = {
       allow: "accept",
+      "allow-session": "acceptForSession",
       "allow-future": "acceptWithExecpolicyAmendment",
       deny: "decline",
     } as const;
@@ -250,6 +258,9 @@ export class ApprovalRouter {
           ...(typeof params.cwd === "string" ? { cwd: boundedDisplay(params.cwd) } : {}),
           expiresAt: record.expiresAt,
           ...(execpolicyAmendment === undefined ? {} : { execpolicyAmendment }),
+          ...(canApproveCommandForSession(record.method, record.params)
+            ? { canAllowSession: true }
+            : {}),
           actions: ["allow", "deny"],
         }),
         "message ID",
