@@ -161,6 +161,115 @@ describe("AppServerClient", () => {
     );
   });
 
+  it("routes typed input and MCP elicitation requests to generic handlers with request identity", async () => {
+    const { client, server } = createClient();
+    const input = vi.fn(() => ({ answers: { q: { answers: ["Seoul"] } } }));
+    const elicitation = vi.fn(() => ({ action: "accept" as const, content: { enabled: true } }));
+    client.handleRequest("item/tool/requestUserInput", input);
+    client.handleRequest("mcpServer/elicitation/request", elicitation);
+
+    const params = {
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "item",
+      isBlocking: true,
+      questions: [{ id: "q", question: "Where?", header: "Region" }],
+    };
+    server.send({ id: "question", method: "item/tool/requestUserInput", params });
+    await expect(server.waitForMessage((message) => message.id === "question")).resolves.toEqual({
+      id: "question",
+      result: { answers: { q: { answers: ["Seoul"] } } },
+    });
+    expect(input).toHaveBeenCalledWith(params, {
+      id: "question",
+      method: "item/tool/requestUserInput",
+      signal: expect.any(AbortSignal),
+    });
+
+    server.send({
+      id: 21,
+      method: "mcpServer/elicitation/request",
+      params: {
+        serverName: "example",
+        threadId: "thread",
+        mode: "form",
+        message: "Enable?",
+        requestedSchema: { type: "object", properties: { enabled: { type: "boolean" } } },
+      },
+    });
+    await expect(server.waitForMessage((message) => message.id === 21)).resolves.toEqual({
+      id: 21,
+      result: { action: "accept", content: { enabled: true } },
+    });
+  });
+
+  it("suppresses a reply to a resolved server request while retaining its in-flight ID", async () => {
+    const { client, server } = createClient();
+    const waiting = deferred<{ answers: Record<string, { answers: string[] }> }>();
+    const aborted = vi.fn();
+    client.handleRequest("item/tool/requestUserInput", (_, { signal }) => {
+      signal.addEventListener("abort", aborted);
+      return waiting.promise;
+    });
+    const resolved = vi.fn();
+    client.onNotification("serverRequest/resolved", resolved);
+    server.send({
+      id: 30,
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: "thread",
+        turnId: "turn",
+        itemId: "item",
+        isBlocking: true,
+        questions: [{ id: "q", question: "Where?", header: "Region" }],
+      },
+    });
+    await vi.waitFor(() => expect(client.activeServerRequestCount).toBe(1));
+    server.send({
+      method: "serverRequest/resolved",
+      params: { requestId: 30, threadId: "thread" },
+    });
+    await vi.waitFor(() =>
+      expect(resolved).toHaveBeenCalledWith({ requestId: 30, threadId: "thread" }),
+    );
+    expect(client.activeServerRequestCount).toBe(1);
+    expect(aborted).toHaveBeenCalledOnce();
+    waiting.resolve({ answers: {} });
+    await vi.waitFor(() => expect(client.activeServerRequestCount).toBe(0));
+    expect(server.messages).toEqual([]);
+    expect(client.closed).toBe(false);
+  });
+
+  it("only aborts a pending request for its own thread or transport closure", async () => {
+    const { client, server } = createClient();
+    const waiting = deferred<{ answers: Record<string, { answers: string[] }> }>();
+    const aborted = vi.fn();
+    const resolved = vi.fn();
+    client.handleRequest("item/tool/requestUserInput", (_, { signal }) => {
+      signal.addEventListener("abort", aborted);
+      return waiting.promise;
+    });
+    client.onNotification("serverRequest/resolved", resolved);
+    server.send({
+      id: 31,
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: "thread",
+        turnId: "turn",
+        itemId: "item",
+        isBlocking: true,
+        questions: [{ id: "q", question: "Where?", header: "Region" }],
+      },
+    });
+    await vi.waitFor(() => expect(client.activeServerRequestCount).toBe(1));
+    server.send({ method: "serverRequest/resolved", params: { requestId: 31, threadId: "other" } });
+    await vi.waitFor(() => expect(resolved).toHaveBeenCalledOnce());
+    expect(aborted).not.toHaveBeenCalled();
+    client.close();
+    expect(aborted).toHaveBeenCalledOnce();
+    waiting.resolve({ answers: {} });
+  });
+
   it("rejects approval registration through the generic handler API", () => {
     const { client } = createClient();
     expect(() =>
@@ -374,7 +483,7 @@ describe("AppServerClient", () => {
     server.send({
       id: 20,
       method: "item/commandExecution/requestApproval",
-      params: { ...commandBase, availableDecisions: ["accept"], itemId: "plain" },
+      params: { ...commandBase, availableDecisions: ["accept"], itemId: "plain", kind: "command" },
     });
     server.send({
       id: 21,
@@ -407,6 +516,29 @@ describe("AppServerClient", () => {
       params: { callId: "call", conversationId: "t", fileChanges: {}, grantRoot: "/repo" },
     });
 
+    server.send({
+      id: 27,
+      method: "item/commandExecution/requestApproval",
+      params: {
+        ...commandBase,
+        kind: "command",
+        itemId: "one-shot-with-suggestion",
+        proposedExecpolicyAmendment: ["cp", "/tmp/source", "/tmp/destination"],
+        availableDecisions: [
+          "accept",
+          {
+            acceptWithExecpolicyAmendment: {
+              execpolicy_amendment: ["cp", "/tmp/source", "/tmp/destination"],
+            },
+          },
+          "cancel",
+        ],
+      },
+    });
+
+    await expect(server.waitForMessage((message) => message.id === 27)).resolves.toEqual(
+      currentApprovalResponse(27, "accept"),
+    );
     await expect(server.waitForMessage((message) => message.id === 20)).resolves.toEqual(
       currentApprovalResponse(20, "accept"),
     );
@@ -421,6 +553,45 @@ describe("AppServerClient", () => {
     await expect(server.waitForMessage((message) => message.id === 25)).resolves.toEqual(
       legacyDeniedResponse(25),
     );
+  });
+
+  it("passes through only the exact offered persistent command rule", async () => {
+    const { client, server } = createClient();
+    client.handleApprovalRequest(
+      "item/commandExecution/requestApproval",
+      () => "acceptWithExecpolicyAmendment",
+    );
+    const rule = ["cp", "/tmp/source", "/tmp/destination"];
+    const decision = { acceptWithExecpolicyAmendment: { execpolicy_amendment: rule } };
+    const params = {
+      kind: "command",
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "item",
+      startedAtMs: 1,
+      proposedExecpolicyAmendment: rule,
+      availableDecisions: ["accept", decision, "cancel"],
+    };
+    server.send({ id: 40, method: "item/commandExecution/requestApproval", params });
+    server.send({
+      id: 41,
+      method: "item/commandExecution/requestApproval",
+      params: { ...params, proposedExecpolicyAmendment: ["cp"] },
+    });
+    server.send({
+      id: 42,
+      method: "item/commandExecution/requestApproval",
+      params: { ...params, availableDecisions: ["accept", "cancel"] },
+    });
+    await expect(server.waitForMessage((message) => message.id === 40)).resolves.toEqual({
+      id: 40,
+      result: { decision },
+    });
+    for (const id of [41, 42]) {
+      await expect(server.waitForMessage((message) => message.id === id)).resolves.toEqual(
+        currentApprovalResponse(id, "decline"),
+      );
+    }
   });
 
   it("does not allow approval handlers to inject broader permission grants", async () => {

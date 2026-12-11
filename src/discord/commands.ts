@@ -1,3 +1,5 @@
+export const MAX_STEER_TEXT_LENGTH = 2_000;
+
 export const CODEX_COMMAND = {
   name: "codex",
   description: "Control Codex agent sessions",
@@ -50,6 +52,21 @@ export const CODEX_COMMAND = {
         },
       ],
     },
+    {
+      type: 1,
+      name: "steer",
+      description: "Send a correction to the current Codex turn",
+      options: [
+        {
+          type: 3,
+          name: "text",
+          description: "Correction for the running turn",
+          required: true,
+          min_length: 1,
+          max_length: MAX_STEER_TEXT_LENGTH,
+        },
+      ],
+    },
     { type: 1, name: "interrupt", description: "Interrupt the current Codex turn" },
     {
       type: 1,
@@ -65,13 +82,4 @@ export const CODEX_COMMAND = {
   ],
 } as const;
 
-export type CodexSubcommand =
-  | "status"
-  | "models"
-  | "model"
-  | "reasoning"
-  | "new"
-  | "interrupt"
-  | "spawn"
-  | "stop"
-  | "restart";
+export type CodexSubcommand = (typeof CODEX_COMMAND.options)[number]["name"];

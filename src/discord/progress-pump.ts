@@ -21,7 +21,7 @@ export interface RenderedTerminal {
 }
 
 export interface ProgressPump {
-  start(initialStatus: string): Promise<void>;
+  start(initialStatus?: string): Promise<void>;
   push(event: RenderedProgressEvent): Promise<void>;
   heartbeat(observedAt: number): Promise<void>;
   terminal(status: RenderedTerminal): Promise<void>;
@@ -257,26 +257,14 @@ export class DiscordProgressPump implements ProgressPump {
     );
   }
 
-  start(initialStatus: string): Promise<void> {
+  start(initialStatus?: string): Promise<void> {
     if (this.startPromise !== undefined) return this.startPromise;
     if (this.stopped) return Promise.resolve();
+    this.initialStatus =
+      initialStatus === undefined ? "" : renderedText(initialStatus, "initial status");
     this.started = true;
-    this.initialStatus = truncateUtf16(
-      renderedText(initialStatus, "initial status"),
-      MAX_RENDERED_PROGRESS_LENGTH,
-    );
     this.startPromise = this.serialize(async () => {
-      if (this.stopped) return;
-      try {
-        const receipt = await this.destination.createStatus(
-          this.initialStatus,
-          this.abortController.signal,
-        );
-        this.statusMessageId = acceptedMessageId(receipt.id);
-        this.lastStatusContent = this.initialStatus;
-      } catch {
-        this.disableDelivery();
-      }
+      await this.deliverCurrentStatus();
     });
     return this.startPromise;
   }
@@ -444,21 +432,26 @@ export class DiscordProgressPump implements ProgressPump {
 
   private async deliverCurrentStatus(): Promise<boolean> {
     if (this.stopped || this.deliveryDisabled) return false;
-    if (this.statusMessageId === undefined) {
-      this.disableDelivery();
-      return false;
+    const messageId = this.statusMessageId;
+    if (
+      messageId === undefined &&
+      this.initialStatus.length === 0 &&
+      this.latestStatus === undefined
+    ) {
+      return true;
     }
     const content = this.renderStatus();
     if (content === this.lastStatusContent) return true;
     try {
-      const receipt = await this.destination.editStatus(
-        this.statusMessageId,
-        content,
-        this.abortController.signal,
-      );
-      if (acceptedMessageId(receipt.id) !== this.statusMessageId) {
+      const receipt =
+        messageId === undefined
+          ? await this.destination.createStatus(content, this.abortController.signal)
+          : await this.destination.editStatus(messageId, content, this.abortController.signal);
+      const acceptedId = acceptedMessageId(receipt.id);
+      if (messageId !== undefined && acceptedId !== messageId) {
         throw new BridgeError("RUNTIME", "Progress destination edited an unexpected message.");
       }
+      this.statusMessageId = acceptedId;
       this.lastStatusContent = content;
       return true;
     } catch {
@@ -480,7 +473,7 @@ export class DiscordProgressPump implements ProgressPump {
   }
 
   private renderStatus(override?: string): string {
-    const lines = [this.initialStatus];
+    const lines = this.initialStatus.length === 0 ? [] : [this.initialStatus];
     if (override !== undefined) {
       lines.push(override);
     } else {

@@ -48,6 +48,7 @@ const clientRequestMethods = [
   "thread/read",
   "thread/inject_items",
   "turn/start",
+  "turn/steer",
   "turn/interrupt",
 ];
 
@@ -64,6 +65,7 @@ const serverNotificationMethods = [
   "item/commandExecution/outputDelta",
   "warning",
   "error",
+  "serverRequest/resolved",
 ];
 
 const serverRequestMethods = [
@@ -73,7 +75,25 @@ const serverRequestMethods = [
   "item/tool/call",
   "execCommandApproval",
   "applyPatchApproval",
+  "item/tool/requestUserInput",
+  "mcpServer/elicitation/request",
 ];
+
+function turnSteerParamsSchema(): JsonSchema {
+  return objectSchema(["expectedTurnId", "input", "threadId"], {
+    clientUserMessageId: { type: ["string", "null"] },
+    expectedTurnId: { type: "string" },
+    input: {
+      type: "array",
+      items: objectSchema(["text", "type"], {
+        text: { type: "string" },
+        text_elements: { type: "array" },
+        type: { type: "string", enum: ["text"] },
+      }),
+    },
+    threadId: { type: "string" },
+  });
+}
 
 function clientMethodParams(method: string): JsonSchema {
   switch (method) {
@@ -113,6 +133,8 @@ function clientMethodParams(method: string): JsonSchema {
         input: { type: "array" },
         threadId: { type: "string" },
       });
+    case "turn/steer":
+      return turnSteerParamsSchema();
     case "turn/interrupt":
       return objectSchema(["threadId", "turnId"], {
         threadId: { type: "string" },
@@ -151,6 +173,60 @@ function serverMethodParams(method: string): JsonSchema {
         permissions: { type: "object" },
         reason: { type: ["string", "null"] },
       });
+    case "item/tool/requestUserInput":
+      return objectSchema(["isBlocking", "itemId", "questions", "threadId", "turnId"], {
+        autoResolutionMs: { type: ["integer", "null"], minimum: 0 },
+        isBlocking: { type: "boolean" },
+        itemId: { type: "string" },
+        questions: {
+          type: "array",
+          items: objectSchema(["header", "id", "question"], {
+            header: { type: "string" },
+            id: { type: "string" },
+            isOther: { type: "boolean" },
+            isSecret: { type: "boolean" },
+            options: {
+              type: ["array", "null"],
+              items: objectSchema(["description", "label"], {
+                description: { type: "string" },
+                label: { type: "string" },
+              }),
+            },
+            question: { type: "string" },
+          }),
+        },
+        threadId: { type: "string" },
+        turnId: { type: "string" },
+      });
+    case "mcpServer/elicitation/request":
+      return {
+        ...objectSchema(["serverName", "threadId"], {
+          serverName: { type: "string" },
+          threadId: { type: "string" },
+          turnId: { type: ["string", "null"] },
+        }),
+        oneOf: [
+          objectSchema(["message", "mode", "requestedSchema"], {
+            message: { type: "string" },
+            mode: { type: "string", enum: ["form"] },
+            requestedSchema: objectSchema(["properties", "type"], {
+              properties: { type: "object" },
+              type: { type: "string", enum: ["object"] },
+            }),
+          }),
+          objectSchema(["message", "mode", "requestedSchema"], {
+            message: { type: "string" },
+            mode: { type: "string", enum: ["openai/form"] },
+            requestedSchema: true,
+          }),
+          objectSchema(["elicitationId", "message", "mode", "url"], {
+            elicitationId: { type: "string" },
+            message: { type: "string" },
+            mode: { type: "string", enum: ["url"] },
+            url: { type: "string" },
+          }),
+        ],
+      };
     case "item/tool/call":
       return objectSchema(["arguments", "callId", "threadId", "tool", "turnId"], {
         arguments: true,
@@ -619,6 +695,10 @@ function validBundle(): Record<string, JsonSchema> {
     message: { type: "string" },
     threadId: { type: ["string", "null"] },
   });
+  const serverRequestResolvedNotification = objectSchema(["requestId", "threadId"], {
+    requestId: { type: ["string", "integer"] },
+    threadId: { type: "string" },
+  });
   const notificationDefinitions: Record<string, JsonSchema> = {
     Turn: turn,
     ThreadItem: (itemStartedNotification.definitions as Record<string, JsonSchema>)
@@ -635,6 +715,7 @@ function validBundle(): Record<string, JsonSchema> {
     CommandExecutionOutputDeltaNotification: commandExecutionOutputDeltaNotification,
     WarningNotification: warningNotification,
     ErrorNotification: errorNotification,
+    ServerRequestResolvedNotification: serverRequestResolvedNotification,
   };
   const notificationDefinitionNames: Record<string, string> = {
     "turn/started": "TurnStartedNotification",
@@ -649,6 +730,7 @@ function validBundle(): Record<string, JsonSchema> {
     "item/commandExecution/outputDelta": "CommandExecutionOutputDeltaNotification",
     warning: "WarningNotification",
     error: "ErrorNotification",
+    "serverRequest/resolved": "ServerRequestResolvedNotification",
   };
 
   return {
@@ -900,6 +982,8 @@ function validBundle(): Record<string, JsonSchema> {
       { turn: { $ref: "#/definitions/Turn" } },
       { Turn: turn },
     ),
+    "v2/TurnSteerParams.json": turnSteerParamsSchema(),
+    "v2/TurnSteerResponse.json": objectSchema(["turnId"], { turnId: { type: "string" } }),
     "v2/TurnInterruptParams.json": objectSchema(["threadId", "turnId"], {
       threadId: { type: "string" },
       turnId: { type: "string" },
@@ -917,6 +1001,21 @@ function validBundle(): Record<string, JsonSchema> {
     "v2/CommandExecutionOutputDeltaNotification.json": commandExecutionOutputDeltaNotification,
     "v2/WarningNotification.json": warningNotification,
     "v2/ErrorNotification.json": errorNotification,
+    "v2/ServerRequestResolvedNotification.json": serverRequestResolvedNotification,
+    "ToolRequestUserInputParams.json": serverMethodParams("item/tool/requestUserInput"),
+    "ToolRequestUserInputResponse.json": objectSchema(["answers"], {
+      answers: {
+        type: "object",
+        additionalProperties: objectSchema(["answers"], {
+          answers: { type: "array", items: { type: "string" } },
+        }),
+      },
+    }),
+    "McpServerElicitationRequestParams.json": serverMethodParams("mcpServer/elicitation/request"),
+    "McpServerElicitationRequestResponse.json": objectSchema(["action"], {
+      action: { type: "string", enum: ["accept", "decline", "cancel"] },
+      content: true,
+    }),
     "CommandExecutionRequestApprovalParams.json": commandApprovalParams,
     "CommandExecutionRequestApprovalResponse.json": currentApprovalResponse,
     "FileChangeRequestApprovalParams.json": approvalParams,
@@ -1103,6 +1202,37 @@ describe("App Server protocol compatibility", () => {
     await expect(checkProtocolSchemaBundle(directory)).resolves.toMatchObject({
       compatible: true,
     });
+  });
+
+  it("accepts current thread responses that require a nullable project ID", async () => {
+    const directory = await writeBundle((bundle) => {
+      for (const method of ["Start", "Resume", "Read", "List"]) {
+        const schema = bundle[`v2/Thread${method}Response.json`] as {
+          definitions: { Thread: JsonSchema };
+        };
+        schema.definitions.Thread = objectSchema(["id", "projectId"], {
+          id: { type: "string" },
+          projectId: { type: ["string", "null"] },
+        });
+      }
+    });
+
+    await expect(checkProtocolSchemaBundle(directory)).resolves.toEqual({ compatible: true });
+  });
+
+  it("requires the expected turn ID on steer requests", async () => {
+    await expectIncompatible((bundle) => {
+      const params = bundle["v2/TurnSteerParams.json"] as { required: string[] };
+      params.required = params.required.filter((key) => key !== "expectedTurnId");
+    }, "turn/steer parameters");
+  });
+
+  it("requires a string turn ID in the steer response", async () => {
+    await expectIncompatible((bundle) => {
+      bundle["v2/TurnSteerResponse.json"] = objectSchema(["turnId"], {
+        turnId: { type: ["string", "integer"] },
+      });
+    }, "turn/steer response");
   });
 
   it("accepts coherent alternative success and error envelope branches", async () => {
@@ -1726,6 +1856,32 @@ if (process.argv[2] === "--version") {
           "thread/inject_items",
       );
     }, "client request thread/inject_items");
+  });
+
+  it("requires typed user input answers", async () => {
+    await expectIncompatible((bundle) => {
+      bundle["ToolRequestUserInputResponse.json"] = objectSchema(["answers"], {
+        answers: { type: "object" },
+      });
+    }, "user input response");
+  });
+
+  it("requires an MCP elicitation response to support declining", async () => {
+    await expectIncompatible((bundle) => {
+      bundle["McpServerElicitationRequestResponse.json"] = objectSchema(["action"], {
+        action: { type: "string", enum: ["accept"] },
+        content: true,
+      });
+    }, "MCP elicitation response");
+  });
+
+  it("requires both request id types on the server request resolved notification", async () => {
+    await expectIncompatible((bundle) => {
+      bundle["v2/ServerRequestResolvedNotification.json"] = objectSchema(
+        ["requestId", "threadId"],
+        { requestId: { type: "integer" }, threadId: { type: "string" } },
+      );
+    }, "server request resolved notification");
   });
 
   it("rejects a missing permission approval request", async () => {

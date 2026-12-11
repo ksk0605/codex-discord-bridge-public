@@ -1,9 +1,13 @@
 import {
   type ApprovalRequestMethod,
+  approvalActionForResponse,
   approvalResponseForRequest,
   currentApprovalResponse,
+  isApprovalRequestMethod,
   legacyDeniedResponse,
+  type MvpApprovalAction,
   methodNotSupportedResponse,
+  offeredExecpolicyAmendment,
   permissionDeclinedResponse,
   type RequestId,
   type ServerRequestParams,
@@ -26,6 +30,9 @@ export interface ApprovalNotice {
   readonly itemId: string;
   readonly command?: string;
   readonly cwd?: string;
+  readonly network?: { readonly host: string; readonly protocol: string };
+  readonly expiresAt?: number;
+  readonly execpolicyAmendment?: readonly string[];
   readonly actions: readonly ["allow", "deny"];
 }
 
@@ -37,7 +44,7 @@ export interface ApprovalInteraction {
   readonly requestId: RequestId;
   readonly messageId: string;
   readonly userId: string;
-  readonly action: "allow" | "deny";
+  readonly action: "allow" | "allow-future" | "deny";
 }
 
 export interface ApprovalRouterRequest<Method extends string = string> {
@@ -98,7 +105,7 @@ function responseFor(
   id: RequestId,
   method: ApprovalRequestMethod,
   params: ServerRequestParams<ApprovalRequestMethod>,
-  action: "accept" | "decline",
+  action: MvpApprovalAction,
   rejection?: string,
 ): ApprovalResponse {
   if (rejection !== undefined) {
@@ -140,13 +147,10 @@ export class ApprovalRouter {
   }
 
   register(request: ApprovalRouterRequest): Promise<ApprovalResponse> {
-    if (!Object.hasOwn(serverRequestSchemas, request.method)) {
+    if (!isApprovalRequestMethod(request.method)) {
       return Promise.resolve(methodNotSupportedResponse(request.id));
     }
-    if (request.method === "item/tool/call") {
-      return Promise.resolve(methodNotSupportedResponse(request.id));
-    }
-    const method = request.method as ApprovalRequestMethod;
+    const method = request.method;
     const parsed = serverRequestSchemas[method].params.safeParse(request.params);
     if (!parsed.success || this.pending.size >= this.maxPending) {
       if (request.method === "item/permissions/requestApproval")
@@ -182,15 +186,26 @@ export class ApprovalRouter {
     });
   }
 
-  handleInteraction(interaction: ApprovalInteraction): boolean {
+  handleInteraction(interaction: ApprovalInteraction): MvpApprovalAction | false {
     if (interaction.userId !== this.ownerId || interaction.messageId.length > MAX_ID) return false;
     const record = this.pending.get(idKey(interaction.requestId));
     if (record === undefined || record.messageId !== interaction.messageId) return false;
-    this.complete(
-      idKey(interaction.requestId),
-      interaction.action === "allow" ? "accept" : "decline",
-    );
-    return true;
+    const decisions = {
+      allow: "accept",
+      "allow-future": "acceptWithExecpolicyAmendment",
+      deny: "decline",
+    } as const;
+    return this.complete(idKey(interaction.requestId), decisions[interaction.action]);
+  }
+
+  resolve(threadId: string, requestId: RequestId): void {
+    const key = idKey(requestId);
+    const record = this.pending.get(key);
+    if (record === undefined) return;
+    const params = record.params as Record<string, unknown>;
+    if ((params.threadId ?? params.conversationId) === threadId) {
+      this.complete(key, "decline", "Approval resolved by Codex");
+    }
   }
 
   cancelAll(): void {
@@ -205,6 +220,17 @@ export class ApprovalRouter {
     try {
       const params = record.params as Record<string, unknown>;
       const command = renderCommand(params.command);
+      const network =
+        record.method === "item/commandExecution/requestApproval"
+          ? (record.params as ServerRequestParams<"item/commandExecution/requestApproval">)
+              .networkApprovalContext
+          : undefined;
+      const execpolicyAmendment =
+        record.method === "item/commandExecution/requestApproval"
+          ? offeredExecpolicyAmendment(
+              record.params as ServerRequestParams<"item/commandExecution/requestApproval">,
+            )?.acceptWithExecpolicyAmendment.execpolicy_amendment
+          : undefined;
       const messageId = boundedId(
         await this.discord.sendApproval({
           ownerId: this.ownerId,
@@ -213,26 +239,45 @@ export class ApprovalRouter {
           threadId: boundedId(String(params.threadId ?? params.conversationId), "thread ID"),
           turnId: boundedId(String(params.turnId ?? params.callId), "turn ID"),
           itemId: boundedId(String(params.itemId ?? params.callId), "item ID"),
-          ...(command === undefined ? {} : { command }),
+          ...(command === undefined || network != null ? {} : { command }),
+          ...(network == null
+            ? {}
+            : { network: { host: boundedDisplay(network.host), protocol: network.protocol } }),
           ...(typeof params.cwd === "string" ? { cwd: boundedDisplay(params.cwd) } : {}),
+          expiresAt: record.expiresAt,
+          ...(execpolicyAmendment === undefined ? {} : { execpolicyAmendment }),
           actions: ["allow", "deny"],
         }),
         "message ID",
       );
       const current = this.pending.get(key);
-      if (current === undefined || current.settled) return;
+      if (current !== record || current.settled) return;
       current.messageId = messageId;
     } catch {
-      this.complete(key, "decline", "Approval delivery failed");
+      if (this.pending.get(key) === record) {
+        this.complete(key, "decline", "Approval delivery failed");
+      }
     }
   }
 
-  private complete(key: string, action: "accept" | "decline", rejection?: string): void {
+  private complete(
+    key: string,
+    action: MvpApprovalAction,
+    rejection?: string,
+  ): MvpApprovalAction | false {
     const record = this.pending.get(key);
-    if (record === undefined || record.settled) return;
+    if (record === undefined || record.settled) return false;
     record.settled = true;
     this.pending.delete(key);
     if (record.timer !== undefined) clearTimeout(record.timer);
-    record.resolve(responseFor(record.request.id, record.method, record.params, action, rejection));
+    const response = responseFor(
+      record.request.id,
+      record.method,
+      record.params,
+      action,
+      rejection,
+    );
+    record.resolve(response);
+    return approvalActionForResponse(response);
   }
 }

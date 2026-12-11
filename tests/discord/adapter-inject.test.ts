@@ -51,7 +51,7 @@ function fixture() {
     } as never,
     runtime,
     manager: {} as never,
-    approval: { handleInteraction: vi.fn(() => false) },
+    approval: { handleInteraction: vi.fn(() => false as const) },
     onError: (error) => errors.push(error),
   });
   return { adapter, transport, enqueue, sent, calls, errors };

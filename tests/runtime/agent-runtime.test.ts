@@ -95,6 +95,9 @@ class FakeSession implements AgentRuntimeSession {
   readonly turnSettings: Array<CodexTurnSettings | undefined> = [];
   readonly resumes: string[] = [];
   readonly interrupts: Array<[string, string]> = [];
+  readonly steer = vi.fn(async (_threadId: string, turnId: string, _text: string) => ({
+    turnId,
+  }));
   readonly listeners = new Map<
     AgentRuntimeEvent["method"],
     Set<(event: AgentRuntimeEvent) => void>
@@ -1762,6 +1765,78 @@ describe("AgentRuntime", () => {
     await vi.waitFor(() => expect(session.starts).toHaveLength(1));
     session.emit({ method: "turn/completed", threadId: binding.threadId, turnId: "turn-1" });
     await turn;
+  });
+
+  it("steers only the active turn from its original Discord channel and author", async () => {
+    const session = new FakeSession();
+    const output = { sendText: vi.fn(async () => [testReceipt()]) } satisfies AgentRuntimeOutput;
+    const runtime = new AgentRuntime(ports(session, output), { clock: immediateClock });
+    await runtime.start();
+    const origin = { channelId: "123", authorId: "789", guildId: "111" };
+
+    expect(runtime.getSteerTarget(origin)).toBeUndefined();
+    const started = runtime.enqueue({ ...input, ...origin });
+    await vi.waitFor(() =>
+      expect(runtime.getSteerTarget(origin)).toEqual({
+        threadId: binding.threadId,
+        turnId: "turn-1",
+      }),
+    );
+    const target = { threadId: binding.threadId, turnId: "turn-1" };
+    for (const wrongOrigin of [
+      { ...origin, channelId: "333" },
+      { ...origin, authorId: "444" },
+      { ...origin, guildId: "555" },
+    ]) {
+      expect(runtime.getSteerTarget(wrongOrigin)).toBeUndefined();
+      await expect(runtime.steer(wrongOrigin, "correction", target)).rejects.toMatchObject({
+        code: "CONFLICT",
+      });
+    }
+    for (const text of ["   ", "x".repeat(2_001)]) {
+      await expect(runtime.steer(origin, text, target)).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+      });
+    }
+    expect(session.steer).not.toHaveBeenCalled();
+
+    await expect(runtime.steer(origin, "correction", target)).resolves.toEqual({
+      turnId: "turn-1",
+    });
+    expect(session.steer).toHaveBeenCalledExactlyOnceWith(binding.threadId, "turn-1", "correction");
+    expect(session.starts).toHaveLength(1);
+    session.emit({ method: "turn/completed", threadId: binding.threadId, turnId: "turn-1" });
+    await started;
+  });
+
+  it("rejects a stale steering target and does not reroute failed steering to another turn", async () => {
+    const session = new FakeSession();
+    const output = { sendText: vi.fn(async () => [testReceipt()]) } satisfies AgentRuntimeOutput;
+    const runtime = new AgentRuntime(ports(session, output), { clock: immediateClock });
+    await runtime.start();
+    const origin = { channelId: input.channelId, authorId: input.authorId };
+    const first = runtime.enqueue(input);
+    const second = runtime.enqueue({ ...input, messageId: "765", text: "next task" });
+    await vi.waitFor(() => expect(runtime.getSteerTarget(origin)?.turnId).toBe("turn-1"));
+    const firstTarget = { threadId: binding.threadId, turnId: "turn-1" };
+    session.steer.mockRejectedValueOnce(new BridgeError("RUNTIME", "turn changed"));
+    await expect(runtime.steer(origin, "correction", firstTarget)).rejects.toMatchObject({
+      code: "RUNTIME",
+    });
+    expect(session.starts).toHaveLength(1);
+
+    session.nextTurnId = "turn-2";
+    session.emit({ method: "turn/completed", threadId: binding.threadId, turnId: "turn-1" });
+    await first;
+    await vi.waitFor(() => expect(runtime.getSteerTarget(origin)?.turnId).toBe("turn-2"));
+    await expect(runtime.steer(origin, "stale", firstTarget)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    expect(session.steer).toHaveBeenCalledExactlyOnceWith(binding.threadId, "turn-1", "correction");
+    expect(session.starts).toHaveLength(2);
+    expect(session.starts[1]).toContain("next task");
+    session.emit({ method: "turn/completed", threadId: binding.threadId, turnId: "turn-2" });
+    await second;
   });
 
   it("interrupts the exact active turn without disturbing queued FIFO work", async () => {

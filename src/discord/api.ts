@@ -64,18 +64,22 @@ interface DiscordRequest {
 
 const GLOBAL_CODEX_COMMAND = [CODEX_COMMAND] as const;
 
-const statusSubcommand = GLOBAL_CODEX_COMMAND[0].options[0];
-const modelsSubcommand = GLOBAL_CODEX_COMMAND[0].options[1];
-const modelSubcommand = GLOBAL_CODEX_COMMAND[0].options[2];
-const reasoningSubcommand = GLOBAL_CODEX_COMMAND[0].options[3];
-const newSubcommand = GLOBAL_CODEX_COMMAND[0].options[4];
-const interruptSubcommand = GLOBAL_CODEX_COMMAND[0].options[5];
-const spawnSubcommand = GLOBAL_CODEX_COMMAND[0].options[6];
-const stopSubcommand = GLOBAL_CODEX_COMMAND[0].options[7];
-const restartSubcommand = GLOBAL_CODEX_COMMAND[0].options[8];
+const [
+  statusSubcommand,
+  modelsSubcommand,
+  modelSubcommand,
+  reasoningSubcommand,
+  newSubcommand,
+  steerSubcommand,
+  interruptSubcommand,
+  spawnSubcommand,
+  stopSubcommand,
+  restartSubcommand,
+] = CODEX_COMMAND.options;
 const nameOption = modelSubcommand.options[0];
 const effortOption = reasoningSubcommand.options[0];
 const confirmOption = newSubcommand.options[0];
+const steerTextOption = steerSubcommand.options[0];
 const botOption = spawnSubcommand.options[0];
 const workspaceOption = spawnSubcommand.options[1];
 
@@ -155,6 +159,25 @@ const RegisteredCommandSchema = z
                 name: z.literal(confirmOption.name),
                 description: z.literal(confirmOption.description),
                 required: z.literal(confirmOption.required).optional(),
+              })
+              .passthrough(),
+          ]),
+        })
+        .passthrough(),
+      z
+        .object({
+          type: z.literal(steerSubcommand.type),
+          name: z.literal(steerSubcommand.name),
+          description: z.literal(steerSubcommand.description),
+          options: z.tuple([
+            z
+              .object({
+                type: z.literal(steerTextOption.type),
+                name: z.literal(steerTextOption.name),
+                description: z.literal(steerTextOption.description),
+                required: z.literal(steerTextOption.required),
+                min_length: z.literal(steerTextOption.min_length),
+                max_length: z.literal(steerTextOption.max_length),
               })
               .passthrough(),
           ]),

@@ -27,7 +27,6 @@ import {
   type ProgressPumpDestination,
 } from "./progress-pump.js";
 
-const INITIAL_STATUS = "Preparing";
 const PROGRESS_UNAVAILABLE_NOTICE =
   "Progress display is unavailable; the Codex turn will continue.";
 const PROGRESS_THREAD_REDIRECT =
@@ -216,11 +215,6 @@ function sourceFrom(input: DiscordProgressControllerSource): {
   };
 }
 
-function sourceLink(source: TurnProgressSource): string {
-  const guild = source.guildId ?? "@me";
-  return `https://discord.com/channels/${guild}/${source.channelId}/${source.messageId}`;
-}
-
 function progressThreadLink(
   source: TurnProgressSource,
   destination: ProgressDestination | undefined,
@@ -236,10 +230,6 @@ function deliveryReceiptLink(
   if (receipt === undefined) return undefined;
   const guild = source.guildId ?? "@me";
   return `https://discord.com/channels/${guild}/${receipt.channelId}/${receipt.messageId}`;
-}
-
-function initialStatus(source: TurnProgressSource): string {
-  return `${INITIAL_STATUS}\nSource: ${sourceLink(source)}`;
 }
 
 function allThreadCapabilities(capabilities: DiscordProgressCapabilities): boolean {
@@ -488,7 +478,7 @@ export class DiscordProgressController {
     if (observation.durable) {
       await this.journal.markPreparing(observation.source.messageId, this.timestamp());
     }
-    await this.pushState(observation, "preparing");
+    this.touch(observation);
   }
 
   async queued(source: TurnProgressSource): Promise<void> {
@@ -769,35 +759,9 @@ export class DiscordProgressController {
     journalOwned = durableIntent,
     retainedDestination?: ProgressDestination,
   ): Promise<ActiveObservation | undefined> {
-    let acceptedStatusId: string | undefined;
-    const destination: ProgressPumpDestination = {
-      createStatus: async (content) => {
-        const receipt =
-          existing === undefined
-            ? await this.transport.sendMessage(parsed.source.channelId, { content })
-            : await this.transport.editMessage(existing.channelId, existing.messageId, { content });
-        acceptedStatusId = receipt.id;
-        return receipt;
-      },
-      editStatus: async (messageId, content) =>
-        this.transport.editMessage(parsed.source.channelId, messageId, { content }),
-      append: async () => {
-        if (acceptedStatusId === undefined) {
-          throw boundedRuntimeError("In-place progress status is unavailable.");
-        }
-        return { id: acceptedStatusId };
-      },
-    };
-    const pump = this.createPump(destination);
-    await pump.start(initialStatus(parsed.source));
-    if (acceptedStatusId === undefined) {
-      await pump.stop();
-      return undefined;
-    }
-    const confirmed: ProgressDestination = {
+    const confirmed: Extract<ProgressDestination, { kind: "inPlace" }> = existing ?? {
       channelId: parsed.source.channelId,
       kind: "inPlace",
-      messageId: acceptedStatusId,
     };
     let durable = durableIntent;
     if (durableIntent && existing === undefined) {
@@ -808,6 +772,48 @@ export class DiscordProgressController {
         this.report(error);
       }
     }
+
+    let acceptedStatusId = existing?.messageId;
+    const createStatus = async (content: string) => {
+      let receipt: { readonly id: string };
+      try {
+        receipt =
+          acceptedStatusId === undefined
+            ? await this.transport.sendMessage(parsed.source.channelId, { content })
+            : await this.transport.editMessage(parsed.source.channelId, acceptedStatusId, {
+                content,
+              });
+      } catch (error) {
+        await this.transport
+          .sendMessage(parsed.source.channelId, { content: PROGRESS_UNAVAILABLE_NOTICE })
+          .catch((noticeError) => this.report(noticeError));
+        throw error;
+      }
+      acceptedStatusId = receipt.id;
+      if (durable && confirmed.messageId === undefined) {
+        try {
+          await this.journal.confirmDestination(
+            parsed.source.messageId,
+            { ...confirmed, messageId: acceptedStatusId },
+            this.timestamp(),
+          );
+        } catch (error) {
+          this.report(error);
+        }
+      }
+      return receipt;
+    };
+    const destination: ProgressPumpDestination = {
+      createStatus,
+      editStatus: async (messageId, content) =>
+        this.transport.editMessage(parsed.source.channelId, messageId, { content }),
+      append: async (content) => {
+        if (acceptedStatusId === undefined) return createStatus(content);
+        return { id: acceptedStatusId };
+      },
+    };
+    const pump = this.createPump(destination);
+    await pump.start();
     const observation: ActiveObservation = {
       controllerSource: parsed.controllerSource,
       deliveryTail: Promise.resolve(),
@@ -833,23 +839,29 @@ export class DiscordProgressController {
     if (destination.kind === "inPlace") {
       return this.beginInPlace(parsed, durable, destination);
     }
-    let statusAccepted = false;
+    let statusChannelId = destination.threadId;
+    let inlineStatusId: string | undefined;
     const pumpDestination: ProgressPumpDestination = {
       createStatus: async (content) => {
-        const receipt = await this.transport.sendMessage(destination.threadId, { content });
-        statusAccepted = true;
-        return receipt;
+        try {
+          return await this.transport.sendMessage(destination.threadId, { content });
+        } catch (error) {
+          this.report(error);
+          const receipt = await this.transport.sendMessage(parsed.source.channelId, { content });
+          statusChannelId = parsed.source.channelId;
+          inlineStatusId = receipt.id;
+          return receipt;
+        }
       },
       editStatus: async (messageId, content) =>
-        this.transport.editMessage(destination.threadId, messageId, { content }),
-      append: async (content) => this.transport.sendMessage(destination.threadId, { content }),
+        this.transport.editMessage(statusChannelId, messageId, { content }),
+      append: async (content) =>
+        inlineStatusId === undefined
+          ? this.transport.sendMessage(statusChannelId, { content })
+          : { id: inlineStatusId },
     };
     const pump = this.createPump(pumpDestination);
-    await pump.start(initialStatus(parsed.source));
-    if (!statusAccepted) {
-      await pump.stop();
-      return undefined;
-    }
+    await pump.start();
     const observation: ActiveObservation = {
       controllerSource: parsed.controllerSource,
       deliveryTail: Promise.resolve(),
@@ -899,7 +911,7 @@ export class DiscordProgressController {
 
   private async pushState(
     observation: ActiveObservation,
-    state: "preparing" | "queued" | "running",
+    state: "queued" | "running",
   ): Promise<void> {
     this.touch(observation);
     await observation.pump?.push(renderTurnProgressEvent({ state, type: "state" }));
@@ -978,10 +990,12 @@ export class DiscordProgressController {
         await this.transport.sendMessage(destination.threadId, {
           content: rendered.text,
         });
-      } else {
+      } else if (destination.messageId !== undefined) {
         await this.transport.editMessage(destination.channelId, destination.messageId, {
           content: rendered.text,
         });
+      } else {
+        await this.transport.sendMessage(destination.channelId, { content: rendered.text });
       }
     } catch (error) {
       this.report(error);

@@ -49,6 +49,21 @@ directory can be anywhere on the machine.
 Use `--mention` to require bot mentions in an allowed channel. Repeat `--channel` to allow more
 channels for the same bot. Use a separate Discord bot token for every additional agent.
 
+## Answer Questions and Correct an Active Turn
+
+Reply to the bot's question message in the original Discord channel or thread. The question
+card explains how to enter an option or a form response. The registered bot owner can answer
+the prompt or use the approval buttons on an approval card.
+
+Use `/codex steer text:<correction>` to send a correction to a running turn from the same
+Discord channel or thread where you started it. Regular messages remain separate queued turns.
+
+Refresh the slash command on existing bridge bots after upgrading:
+
+```bash
+node dist/cli.js bot commands-register bot-one
+```
+
 ## Inject Turns from Local Processes
 
 Bots ignore messages from other bots, so a cron job, a local task hub, or another agent hands work

@@ -78,6 +78,21 @@ const CODEX_COMMAND = {
     },
     {
       type: 1,
+      name: "steer",
+      description: "Send a correction to the current Codex turn",
+      options: [
+        {
+          type: 3,
+          name: "text",
+          description: "Correction for the running turn",
+          required: true,
+          min_length: 1,
+          max_length: 2000,
+        },
+      ],
+    },
+    {
+      type: 1,
       name: "interrupt",
       description: "Interrupt the current Codex turn",
     },
@@ -586,7 +601,7 @@ describe("verifyBotToken", () => {
 });
 
 describe("registerApplicationCommands", () => {
-  it("bulk-overwrites the single global codex command with nine subcommands", async () => {
+  it("bulk-overwrites the single global codex command with ten subcommands", async () => {
     const fake = await startDiscordServer();
 
     await expect(

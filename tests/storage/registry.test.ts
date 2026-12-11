@@ -1676,12 +1676,18 @@ describe("RegistryStore workspace and access operations", () => {
     await seedBindableRegistry(registry);
     await registry.createBinding(bindingInput());
 
+    const codexPath = "/opt/codex/bin/codex";
     const updated = await registry.updateWorkspace(
       "main-workspace",
-      workspace({ cwd: "/tmp/new-project" }),
+      workspace({ cwd: "/tmp/new-project", codexPath }),
     );
 
     expect(updated.cwd).toBe("/tmp/new-project");
+    expect((await registry.read()).workspaces["main-workspace"]?.codexPath).toBe(codexPath);
+    await expectBridgeError(
+      registry.updateWorkspace("main-workspace", { ...updated, codexPath: "bin/codex" }),
+      "INVALID_ARGUMENT",
+    );
   });
 
   it("rejects workspace updates while a referencing binding is active", async () => {

@@ -6,7 +6,11 @@ import type {
   CodexTurnSettings,
   DiscordTurnSource,
 } from "../app-server/session.js";
-import { formatDiscordTurnInput, MAX_DISCORD_ATTACHMENTS } from "../discord/format.js";
+import {
+  DISCORD_MESSAGE_LIMIT,
+  formatDiscordTurnInput,
+  MAX_DISCORD_ATTACHMENTS,
+} from "../discord/format.js";
 import { BridgeError } from "../domain/errors.js";
 import type { AgentModelSettings, WorkspaceProfile } from "../domain/schemas.js";
 import type { AuthorizedOutboundFile } from "../manager/workspaces.js";
@@ -66,6 +70,17 @@ export interface AgentRuntimeSendFileRequest {
 
 export type AgentRuntimeSendFileResult = ServerRequestResult<"item/tool/call">;
 
+export interface TurnSteerOrigin {
+  readonly channelId: string;
+  readonly guildId?: string;
+  readonly authorId: string;
+}
+
+export interface TurnSteerTarget {
+  readonly threadId: string;
+  readonly turnId: string;
+}
+
 export interface AgentRuntimeSession {
   listModels(): Promise<readonly CodexModelCatalogEntry[]>;
   resume(threadId: string, workspace: WorkspaceProfile, inbox: string): Promise<void>;
@@ -75,6 +90,7 @@ export interface AgentRuntimeSession {
     source: DiscordTurnSource,
     settings: CodexTurnSettings,
   ): Promise<{ turnId: string }>;
+  steer?(threadId: string, expectedTurnId: string, input: string): Promise<{ turnId: string }>;
   interrupt(threadId: string, turnId: string): Promise<void>;
   onNotification(
     method: AgentRuntimeEvent["method"],
@@ -402,6 +418,66 @@ export class AgentRuntime {
         throw safeRuntimeError(primary, "Agent runtime shutdown failed.");
       }
     });
+  }
+
+  getSteerTarget(origin: TurnSteerOrigin): TurnSteerTarget | undefined {
+    const { active, binding } = this;
+    if (
+      !this.acceptingTurns ||
+      this.session === undefined ||
+      active === undefined ||
+      binding === undefined ||
+      active.generation !== this.sessionGeneration ||
+      active.item.authorId !== origin.authorId ||
+      active.item.channelId !== origin.channelId ||
+      active.item.guildId !== origin.guildId
+    ) {
+      return undefined;
+    }
+    const turn = this.turns.get(active.turnId);
+    if (
+      turn === undefined ||
+      turn.completionStarted ||
+      turn.settled ||
+      turn.outcome !== "completed"
+    ) {
+      return undefined;
+    }
+    return { threadId: binding.threadId, turnId: active.turnId };
+  }
+
+  async steer(
+    origin: TurnSteerOrigin,
+    text: string,
+    target: TurnSteerTarget,
+  ): Promise<{ turnId: string }> {
+    if (
+      typeof text !== "string" ||
+      text.trim().length === 0 ||
+      text.length > DISCORD_MESSAGE_LIMIT
+    ) {
+      throw new BridgeError("INVALID_ARGUMENT", "Discord steering text is empty or too long.");
+    }
+    const current = this.getSteerTarget(origin);
+    if (
+      current === undefined ||
+      current.threadId !== target.threadId ||
+      current.turnId !== target.turnId
+    ) {
+      throw new BridgeError(
+        "CONFLICT",
+        "The requested Discord turn is no longer available for steering.",
+      );
+    }
+    const session = this.session;
+    if (session?.steer === undefined) {
+      throw new BridgeError("CONFIGURATION", "The Codex session does not support steering.");
+    }
+    const result = await session.steer(current.threadId, current.turnId, text);
+    if (result.turnId !== current.turnId) {
+      throw new BridgeError("RUNTIME", "Codex acknowledged steering for a different turn.");
+    }
+    return result;
   }
 
   async interrupt(): Promise<void> {

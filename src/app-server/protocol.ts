@@ -127,6 +127,7 @@ export type ThreadSourceKind = z.infer<typeof ThreadSourceKindSchema>;
 const ThreadConfigurationSchema = {
   cwd: z.string().nullable().optional(),
   approvalPolicy: ApprovalPolicySchema.nullable().optional(),
+  approvalsReviewer: z.enum(["user", "auto_review"]).nullable().optional(),
   sandbox: SandboxModeSchema.nullable().optional(),
   permissions: z.string().nullable().optional(),
   model: z.string().nullable().optional(),
@@ -264,6 +265,14 @@ export const TurnStartParamsSchema = z
   })
   .passthrough();
 export const TurnStartResponseSchema = z.object({ turn: TurnSchema }).passthrough();
+export const TurnSteerParamsSchema = z
+  .object({
+    threadId: z.string().min(1),
+    expectedTurnId: z.string().min(1),
+    input: z.array(UserInputSchema).min(1),
+  })
+  .passthrough();
+export const TurnSteerResponseSchema = z.object({ turnId: z.string().min(1) }).passthrough();
 export const TurnInterruptParamsSchema = z
   .object({ threadId: z.string(), turnId: z.string() })
   .passthrough();
@@ -281,6 +290,7 @@ export const clientRequestSchemas = {
     result: ThreadInjectItemsResponseSchema,
   },
   "turn/start": { params: TurnStartParamsSchema, result: TurnStartResponseSchema },
+  "turn/steer": { params: TurnSteerParamsSchema, result: TurnSteerResponseSchema },
   "turn/interrupt": { params: TurnInterruptParamsSchema, result: TurnInterruptResponseSchema },
 } as const;
 
@@ -526,7 +536,29 @@ const WarningNotificationSchema = z
   })
   .passthrough();
 
+export const ServerRequestResolvedNotificationSchema = z
+  .object({ threadId: ProtocolIdentifierSchema, requestId: RequestIdSchema })
+  .passthrough();
+const ThreadStatusChangedNotificationSchema = z
+  .object({
+    threadId: ProtocolIdentifierSchema,
+    status: z.discriminatedUnion("type", [
+      z
+        .object({
+          type: z.literal("active"),
+          activeFlags: z.array(ProtocolIdentifierSchema).max(32),
+        })
+        .passthrough(),
+      z.object({ type: z.literal("idle") }).passthrough(),
+      z.object({ type: z.literal("notLoaded") }).passthrough(),
+      z.object({ type: z.literal("systemError") }).passthrough(),
+    ]),
+  })
+  .passthrough();
+
 export const serverNotificationSchemas = {
+  "serverRequest/resolved": ServerRequestResolvedNotificationSchema,
+  "thread/status/changed": ThreadStatusChangedNotificationSchema,
   "turn/started": TurnNotificationSchema,
   "turn/completed": TurnNotificationSchema,
   "item/started": ItemStartedNotificationSchema,
@@ -699,6 +731,10 @@ export const CommandExecutionApprovalDecisionSchema = z.union([
   ExecpolicyAmendmentDecisionSchema,
   NetworkPolicyAmendmentDecisionSchema,
 ]);
+type CommandExecutionApprovalDecision = z.infer<typeof CommandExecutionApprovalDecisionSchema>;
+const CommandExecutionApprovalResultSchema = z
+  .object({ decision: CommandExecutionApprovalDecisionSchema })
+  .strict();
 
 export const CommandApprovalParamsSchema = z
   .object({
@@ -710,6 +746,7 @@ export const CommandApprovalParamsSchema = z
     commandActions: z.array(CommandActionSchema).nullable().optional(),
     cwd: z.string().nullable().optional(),
     environmentId: z.string().nullable().optional(),
+    kind: z.enum(["command", "writeStdin", "humanCommand"]).optional(),
     networkApprovalContext: NetworkApprovalContextSchema.nullable().optional(),
     proposedExecpolicyAmendment: z.array(z.string()).nullable().optional(),
     proposedNetworkPolicyAmendments: z.array(NetworkPolicyAmendmentSchema).nullable().optional(),
@@ -846,10 +883,140 @@ export const ApplyPatchApprovalParamsSchema = z
   })
   .strict();
 
+const SafeAnswerKeySchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((key) => !["__proto__", "constructor", "prototype"].includes(key), "Unsafe answer key");
+
+const ToolRequestUserInputQuestionSchema = z
+  .object({
+    id: SafeAnswerKeySchema,
+    header: ProtocolShortTextSchema,
+    question: ProtocolShortTextSchema,
+    isOther: z.boolean().optional(),
+    isSecret: z.boolean().optional(),
+    options: z
+      .array(
+        z
+          .object({
+            label: ProtocolShortTextSchema,
+            description: ProtocolShortTextSchema,
+          })
+          .passthrough(),
+      )
+      .max(100)
+      .nullable()
+      .optional(),
+  })
+  .passthrough();
+
+export const ToolRequestUserInputParamsSchema = z
+  .object({
+    threadId: ProtocolIdentifierSchema,
+    turnId: ProtocolIdentifierSchema,
+    itemId: ProtocolIdentifierSchema,
+    isBlocking: z.boolean(),
+    autoResolutionMs: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(Number.MAX_SAFE_INTEGER)
+      .nullable()
+      .optional(),
+    questions: z.array(ToolRequestUserInputQuestionSchema).max(64),
+  })
+  .passthrough();
+export type ToolRequestUserInputParams = z.output<typeof ToolRequestUserInputParamsSchema>;
+
+export const ToolRequestUserInputResultSchema = z
+  .object({
+    answers: z.record(
+      SafeAnswerKeySchema,
+      z
+        .object({
+          answers: z.array(ProtocolShortTextSchema).max(64),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+export type ToolRequestUserInputResult = z.output<typeof ToolRequestUserInputResultSchema>;
+
+const McpElicitationBase = {
+  serverName: ProtocolIdentifierSchema,
+  threadId: ProtocolIdentifierSchema,
+  turnId: ProtocolIdentifierSchema.nullable().optional(),
+  environmentId: ProtocolIdentifierSchema.nullable().optional(),
+} as const;
+export const McpServerElicitationRequestParamsSchema = z.discriminatedUnion("mode", [
+  z
+    .object({
+      ...McpElicitationBase,
+      mode: z.literal("form"),
+      message: ProtocolShortTextSchema,
+      requestedSchema: z.unknown(),
+    })
+    .passthrough(),
+  z
+    .object({
+      ...McpElicitationBase,
+      mode: z.literal("openai/form"),
+      message: ProtocolShortTextSchema,
+      requestedSchema: z.unknown(),
+    })
+    .passthrough(),
+  z
+    .object({
+      ...McpElicitationBase,
+      mode: z.literal("openaiForm"),
+      message: ProtocolShortTextSchema,
+      requestedSchema: z.unknown(),
+    })
+    .passthrough(),
+  z
+    .object({
+      ...McpElicitationBase,
+      mode: z.literal("url"),
+      message: ProtocolShortTextSchema,
+      url: ProtocolShortTextSchema,
+      elicitationId: ProtocolIdentifierSchema,
+    })
+    .passthrough(),
+  z
+    .object({
+      ...McpElicitationBase,
+      mode: z.literal("openai/userVerification"),
+      title: ProtocolShortTextSchema,
+      description: ProtocolShortTextSchema,
+      challenge: ProtocolShortTextSchema,
+    })
+    .passthrough(),
+]);
+export type McpServerElicitationRequestParams = z.output<
+  typeof McpServerElicitationRequestParamsSchema
+>;
+
+export const McpServerElicitationResultSchema = z
+  .object({
+    action: z.enum(["accept", "decline", "cancel"]),
+    content: z.unknown().optional(),
+  })
+  .strict();
+export type McpServerElicitationResult = z.output<typeof McpServerElicitationResultSchema>;
+
 export const serverRequestSchemas = {
+  "item/tool/requestUserInput": {
+    params: ToolRequestUserInputParamsSchema,
+    result: ToolRequestUserInputResultSchema,
+  },
+  "mcpServer/elicitation/request": {
+    params: McpServerElicitationRequestParamsSchema,
+    result: McpServerElicitationResultSchema,
+  },
   "item/commandExecution/requestApproval": {
     params: CommandApprovalParamsSchema,
-    result: CurrentApprovalResultSchema,
+    result: CommandExecutionApprovalResultSchema,
   },
   "item/fileChange/requestApproval": {
     params: FileChangeApprovalParamsSchema,
@@ -879,10 +1046,43 @@ export type ServerRequestParams<Method extends ServerRequestMethod> = z.output<
 export type ServerRequestResult<Method extends ServerRequestMethod> = z.input<
   (typeof serverRequestSchemas)[Method]["result"]
 >;
-export type ApprovalRequestMethod = Exclude<ServerRequestMethod, "item/tool/call">;
-export type NonApprovalServerRequestMethod = Extract<ServerRequestMethod, "item/tool/call">;
-export const MvpApprovalActionSchema = z.enum(["accept", "decline"]);
+const NON_APPROVAL_SERVER_REQUEST_METHODS = [
+  "item/tool/call",
+  "item/tool/requestUserInput",
+  "mcpServer/elicitation/request",
+] as const satisfies readonly ServerRequestMethod[];
+export type NonApprovalServerRequestMethod = (typeof NON_APPROVAL_SERVER_REQUEST_METHODS)[number];
+export type ApprovalRequestMethod = Exclude<ServerRequestMethod, NonApprovalServerRequestMethod>;
+
+export function isNonApprovalServerRequestMethod(
+  method: string,
+): method is NonApprovalServerRequestMethod {
+  return (NON_APPROVAL_SERVER_REQUEST_METHODS as readonly string[]).includes(method);
+}
+
+export function isApprovalRequestMethod(method: string): method is ApprovalRequestMethod {
+  return Object.hasOwn(serverRequestSchemas, method) && !isNonApprovalServerRequestMethod(method);
+}
+export const MvpApprovalActionSchema = z.enum([
+  "accept",
+  "acceptWithExecpolicyAmendment",
+  "decline",
+]);
 export type MvpApprovalAction = z.infer<typeof MvpApprovalActionSchema>;
+
+export function approvalActionForResponse(response: unknown): MvpApprovalAction {
+  if (typeof response !== "object" || response === null || !("result" in response)) {
+    return "decline";
+  }
+  const result = response.result;
+  if (typeof result !== "object" || result === null) return "decline";
+  if ("scope" in result && result.scope === "turn") return "accept";
+  if (!("decision" in result)) return "decline";
+  if (ExecpolicyAmendmentDecisionSchema.safeParse(result.decision).success) {
+    return "acceptWithExecpolicyAmendment";
+  }
+  return result.decision === "accept" || result.decision === "approved" ? "accept" : "decline";
+}
 
 export function currentApprovalResponse(
   id: RequestId,
@@ -891,27 +1091,54 @@ export function currentApprovalResponse(
   return { id, result: { decision } };
 }
 
+export function offeredExecpolicyAmendment(request: CommandApprovalParams) {
+  const prefix = request.proposedExecpolicyAmendment;
+  if (
+    prefix == null ||
+    prefix.length === 0 ||
+    (request.kind !== undefined && request.kind !== "command") ||
+    request.additionalPermissions != null ||
+    request.networkApprovalContext != null ||
+    request.proposedNetworkPolicyAmendments != null
+  ) {
+    return undefined;
+  }
+  return request.availableDecisions?.find(
+    (choice): choice is z.infer<typeof ExecpolicyAmendmentDecisionSchema> => {
+      if (typeof choice !== "object" || !("acceptWithExecpolicyAmendment" in choice)) return false;
+      const offered = choice.acceptWithExecpolicyAmendment.execpolicy_amendment;
+      return (
+        offered.length === prefix.length && offered.every((part, index) => part === prefix[index])
+      );
+    },
+  );
+}
+
 export function commandApprovalResponse(
   id: RequestId,
   request: CommandApprovalParams,
   action: MvpApprovalAction,
-): SuccessResponse<{ decision: CurrentApprovalDecision }> {
+): SuccessResponse<{ decision: CommandExecutionApprovalDecision }> {
   if (action === "decline") return currentApprovalResponse(id, "decline");
   const parsedRequest = CommandApprovalParamsSchema.safeParse(request);
-  if (!parsedRequest.success) {
-    return currentApprovalResponse(id, "decline");
-  }
+  if (!parsedRequest.success) return currentApprovalResponse(id, "decline");
   const safeRequest = parsedRequest.data;
-  const isAllowed =
-    safeRequest.availableDecisions?.some((available) => available === "accept") === true;
-  const hasUnrepresentablePrivileges =
-    safeRequest.additionalPermissions != null ||
-    safeRequest.networkApprovalContext != null ||
-    safeRequest.proposedExecpolicyAmendment != null ||
-    safeRequest.proposedNetworkPolicyAmendments != null;
+  if (action === "acceptWithExecpolicyAmendment") {
+    const decision = offeredExecpolicyAmendment(safeRequest);
+    return decision === undefined
+      ? currentApprovalResponse(id, "decline")
+      : { id, result: { decision } };
+  }
+  const isAllowed = safeRequest.availableDecisions?.includes("accept") === true;
+  const missingNetworkContext =
+    safeRequest.proposedNetworkPolicyAmendments != null &&
+    safeRequest.networkApprovalContext == null;
+  // Plain accept is scoped to this command or this network request. It applies no policy rule.
   return currentApprovalResponse(
     id,
-    isAllowed && !hasUnrepresentablePrivileges ? "accept" : "decline",
+    isAllowed && safeRequest.additionalPermissions == null && !missingNetworkContext
+      ? "accept"
+      : "decline",
   );
 }
 
@@ -928,7 +1155,7 @@ export function approvalResponseForRequest<Method extends ApprovalRequestMethod>
       return commandApprovalResponse(
         id,
         request as ServerRequestParams<"item/commandExecution/requestApproval">,
-        accepts ? "accept" : "decline",
+        action.success ? action.data : "decline",
       );
     case "item/fileChange/requestApproval": {
       const file = request as ServerRequestParams<"item/fileChange/requestApproval">;
