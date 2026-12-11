@@ -197,6 +197,22 @@ describe("GuardianOverrideRouter", () => {
     expect(guard.pendingCount()).toBe(1);
   });
 
+  it("accepts a listed approver's click", async () => {
+    const fake = fakePorts();
+    const guard = new GuardianOverrideRouter({
+      ownerId: "owner-1",
+      approverIds: ["approver-2"],
+      botName: "srsr-ops",
+      ports: fake.ports,
+      now: () => 1_000,
+    });
+    guard.handleReview(review());
+    await vi.waitFor(() => expect(fake.notices).toHaveLength(1));
+    expect(guard.handleInteraction(click("message-1", "someone-else"))).toBe(false);
+    expect(guard.handleInteraction(click("message-1", "approver-2"))).toBe(true);
+    await vi.waitFor(() => expect(fake.ports.approve).toHaveBeenCalledTimes(1));
+  });
+
   it("does nothing on the ignore button", async () => {
     const fake = fakePorts();
     const guard = router(fake.ports);
@@ -246,5 +262,53 @@ describe("GuardianOverrideRouter", () => {
     guard.handleInteraction(click());
     await vi.waitFor(() => expect(fake.ports.notifyOwner).toHaveBeenCalledOnce());
     expect(fake.ports.retry).not.toHaveBeenCalled();
+  });
+});
+
+describe("GuardianOverrideRouter precheck (#1898)", () => {
+  it("does not offer a button for a command that fails the shell precheck and tells the bot", async () => {
+    const { ports, notices } = fakePorts();
+    const guard = new GuardianOverrideRouter({
+      ownerId: "owner-1",
+      botName: "srsr-ops",
+      ports,
+      now: () => 1_000,
+    });
+    guard.handleReview(
+      review({
+        action: {
+          type: "command",
+          source: "unifiedExec",
+          command: "/bin/zsh -lc 'path=scripts/a.sql; git show HEAD:$path'",
+          cwd: "/repo",
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(ports.retry).toHaveBeenCalledOnce());
+    expect(notices).toHaveLength(0);
+    expect(guard.pendingCount()).toBe(0);
+    const [channel, text] = (ports.retry as ReturnType<typeof vi.fn>).mock.calls[0] as [
+      string,
+      string,
+    ];
+    expect(channel).toBe("channel-1");
+    expect(text).toContain("버튼 전 점검");
+    expect(text).toContain("path");
+  });
+
+  it("still offers the button when the precheck passes or throws", async () => {
+    const { ports, notices } = fakePorts();
+    const guard = new GuardianOverrideRouter({
+      ownerId: "owner-1",
+      botName: "srsr-ops",
+      ports,
+      now: () => 1_000,
+      precheck: () => {
+        throw new Error("zsh missing");
+      },
+    });
+    guard.handleReview(review());
+    await vi.waitFor(() => expect(notices).toHaveLength(1));
+    expect(ports.retry).not.toHaveBeenCalled();
   });
 });

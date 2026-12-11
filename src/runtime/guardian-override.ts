@@ -10,6 +10,7 @@ import { appendFile } from "node:fs/promises";
 
 import type { AutoApprovalReviewCompleted } from "../app-server/protocol.js";
 import { redactDiscordSecrets } from "../discord/format.js";
+import { precheckCommand } from "./command-precheck.js";
 
 export const GUARDIAN_REQUEST_PREFIX = "guardian:";
 const DEFAULT_TTL_MS = 30 * 60_000;
@@ -51,6 +52,7 @@ export interface GuardianOverridePorts {
 
 export interface GuardianOverrideOptions {
   readonly ownerId: string;
+  readonly approverIds?: readonly string[];
   readonly botName: string;
   readonly ports: GuardianOverridePorts;
   readonly logPath?: string;
@@ -59,6 +61,8 @@ export interface GuardianOverrideOptions {
   readonly fallbackChannelId?: string;
   readonly now?: () => number;
   readonly onError?: (error: unknown) => void;
+  // Checks a denied shell command before a button is offered; issues found → no button (#1898).
+  readonly precheck?: (command: string) => readonly string[];
 }
 
 interface PendingOverride {
@@ -156,6 +160,18 @@ export class GuardianOverrideRouter {
       void this.log({ result: "critical-no-button", reviewId: review.reviewId, summary });
       return;
     }
+    if (review.action.type === "command" && typeof review.action.command === "string") {
+      let issues: readonly string[] = [];
+      try {
+        issues = (this.options.precheck ?? precheckCommand)(review.action.command);
+      } catch (error) {
+        this.options.onError?.(error);
+      }
+      if (issues.length > 0) {
+        void this.precheckFailed(review, summary, issues);
+        return;
+      }
+    }
     if (this.pending.size >= MAX_PENDING) {
       void this.log({ result: "dropped-too-many", reviewId: review.reviewId, summary });
       return;
@@ -216,7 +232,11 @@ export class GuardianOverrideRouter {
   handleInteraction(interaction: GuardianOverrideInteraction): boolean {
     if (typeof interaction.requestId !== "string") return false;
     if (!interaction.requestId.startsWith(GUARDIAN_REQUEST_PREFIX)) return false;
-    if (interaction.userId !== this.options.ownerId) return false;
+    if (
+      interaction.userId !== this.options.ownerId &&
+      !(this.options.approverIds ?? []).includes(interaction.userId)
+    )
+      return false;
     const record = this.pending.get(interaction.requestId);
     if (record === undefined || record.messageId !== interaction.messageId) return false;
     if (this.now() >= record.expiresAt) {
@@ -280,7 +300,7 @@ export class GuardianOverrideRouter {
       await ports.retry(
         channelId,
         [
-          "[브리지 알림] 소유자가 Discord 버튼으로 방금 거절된 동작을 승인했어요. 승인은 Codex 공식 경로(thread/approveGuardianDeniedAction)로 이 대화에 기록됐어요.",
+          "[브리지 알림] 승인 권한자가 Discord 버튼으로 방금 거절된 동작을 승인했어요. 승인은 Codex 공식 경로(thread/approveGuardianDeniedAction)로 이 대화에 기록됐어요.",
           "거절됐던 바로 그 동작만, 내용을 바꾸지 말고 한 번 다시 시도하세요. 다른 동작은 이 승인에 포함되지 않아요.",
           "",
           `승인된 동작: ${record.summary}`,
@@ -295,6 +315,32 @@ export class GuardianOverrideRouter {
           "승인은 기록했지만 자동 재시도를 넣지 못했어요. 봇에게 다시 시도하라고 말해 주세요.",
         )
         .catch(() => undefined);
+    }
+  }
+
+  // The command would fail even if approved, so the owner is not asked; the bot is told why.
+  private async precheckFailed(
+    review: AutoApprovalReviewCompleted,
+    summary: string,
+    issues: readonly string[],
+  ): Promise<void> {
+    await this.log({ result: "precheck-failed", reviewId: review.reviewId, summary, issues });
+    const ports = this.options.ports;
+    const channelId = ports.channelForTurn(review.turnId) ?? this.options.fallbackChannelId;
+    if (channelId === undefined || ports.currentThreadId() !== review.threadId) return;
+    try {
+      await ports.retry(
+        channelId,
+        [
+          "[브리지 알림] 자동 심사에 거절된 명령이 버튼 전 점검에서 문제가 있어 승인 버튼을 올리지 않았어요(허브 #1898).",
+          ...issues.map((issue) => `- ${clip(issue)}`),
+          "명령을 고친 뒤 로컬 드라이런(`zsh -n`, --dry-run, 읽기 전용 확인 등)으로 먼저 확인하고 다시 시도하세요. 같은 명령을 그대로 다시 내지 마세요.",
+          "",
+          `거절된 동작: ${summary}`,
+        ].join("\n"),
+      );
+    } catch (error) {
+      this.options.onError?.(error);
     }
   }
 

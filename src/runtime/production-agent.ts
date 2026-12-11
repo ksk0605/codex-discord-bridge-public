@@ -78,6 +78,7 @@ interface GuardianOverrideConfig {
   readonly autoRetry?: boolean;
   readonly fallbackChannelId?: string;
   readonly approvalChannelId?: string;
+  readonly approverIds?: readonly string[];
 }
 
 // Opt-in per bot: <instance>/guardian-override.json {"enabled": true, ...}. Absent or invalid
@@ -100,9 +101,18 @@ async function loadGuardianOverrideConfig(
     const ttl = config.ttlMinutes;
     const channel = config.fallbackChannelId;
     const approvalChannel = config.approvalChannelId;
+    // Extra people whose clicks count like the owner's, in the shared approval channel only.
+    const approverIds = Array.isArray(config.approverIds)
+      ? config.approverIds.filter(
+          (id): id is string => typeof id === "string" && /^\d{17,20}$/.test(id),
+        )
+      : [];
     return {
       ...(typeof approvalChannel === "string" && /^\d{5,32}$/.test(approvalChannel)
-        ? { approvalChannelId: approvalChannel }
+        ? {
+            approvalChannelId: approvalChannel,
+            ...(approverIds.length === 0 ? {} : { approverIds }),
+          }
         : {}),
       ...(typeof ttl === "number" && Number.isInteger(ttl) && ttl >= 1 && ttl <= 240
         ? { ttlMinutes: ttl }
@@ -568,14 +578,16 @@ export async function createProductionAgentComponent(
     options.createProgressController?.(progressControllerOptions) ??
     new DiscordProgressController(progressControllerOptions);
   let adapter: DiscordGatewayAdapter;
-  const approval = new ApprovalRouter({
-    ownerId: context.bot.ownerUserId,
-    discord: { sendApproval: (notice) => adapter.sendApproval(notice) },
-  });
   const guardianConfig = await loadGuardianOverrideConfig(
     join(context.paths.instanceDirectory(context.binding.id), "guardian-override.json"),
     reportError,
   );
+  const approverIds = guardianConfig?.approverIds;
+  const approval = new ApprovalRouter({
+    ownerId: context.bot.ownerUserId,
+    ...(approverIds === undefined ? {} : { approverIds }),
+    discord: { sendApproval: (notice) => adapter.sendApproval(notice) },
+  });
   let runtimeAppServer: RuntimeAppServer | undefined;
   let runtimeRef: AgentRuntime | undefined;
   const guardian =
@@ -583,6 +595,7 @@ export async function createProductionAgentComponent(
       ? undefined
       : new GuardianOverrideRouter({
           ownerId: context.bot.ownerUserId,
+          ...(approverIds === undefined ? {} : { approverIds }),
           botName: context.bot.name,
           logPath: join(
             context.paths.instanceDirectory(context.binding.id),
@@ -696,6 +709,7 @@ export async function createProductionAgentComponent(
     ...(guardianConfig?.approvalChannelId === undefined
       ? {}
       : { approvalChannelId: guardianConfig.approvalChannelId }),
+    ...(approverIds === undefined ? {} : { approverIds }),
   });
 
   const injectConfig = await loadInjectConfig(

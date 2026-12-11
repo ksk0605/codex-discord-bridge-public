@@ -188,6 +188,7 @@ export interface DiscordInjectedTurn {
   readonly channelId: string;
   readonly authorId: string;
   readonly text: string;
+  readonly visibleText?: string;
   // Also post the final answer here. The inject service checks it against its allowlist.
   readonly announceChannelId?: string;
   // Run the turn in a fresh Codex thread instead of the agent's ongoing one.
@@ -283,8 +284,9 @@ export interface DiscordGatewayAdapterOptions {
   readonly onIngress?: (event: DiscordIngressDiagnostic) => void;
   readonly onError?: (error: unknown) => void;
   // Post approval buttons and owner notices to this guild channel (mentioning the owner)
-  // instead of the owner's DMs. Only the owner's clicks there count.
+  // instead of the owner's DMs. Only clicks by the owner and approverIds count there.
   readonly approvalChannelId?: string;
+  readonly approverIds?: readonly string[];
 }
 
 export interface DiscordIngressDiagnostic {
@@ -864,7 +866,7 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
     input: DiscordInjectedTurn,
   ): Promise<{ receipt: DiscordInjectedReceipt; completion: Promise<void> }> {
     const posted = await this.options.transport.sendMessage(input.channelId, {
-      content: input.text,
+      content: input.visibleText ?? input.text,
     });
     const source: DiscordObservationSource = Object.freeze({
       channelId: input.channelId,
@@ -1019,13 +1021,15 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       const { bot, policy } = await this.snapshot();
       const approvalChannelId = this.options.approvalChannelId;
       if (approvalChannelId !== undefined && event.channelId === approvalChannelId) {
-        // Shared approval channel: Discord authenticates the clicker, so the owner's click
+        // Shared approval channel: Discord authenticates the clicker, so an approver's click
         // there is as strong as a DM. It also confirms ownership like a first owner DM.
-        if (event.userId !== bot.ownerUserId || event.userId === bot.botUserId) {
+        const isOwner = event.userId === bot.ownerUserId;
+        const isApprover = isOwner || (this.options.approverIds ?? []).includes(event.userId);
+        if (!isApprover || event.userId === bot.botUserId) {
           await event.respond("이 승인 요청을 처리할 권한이 없습니다.");
           return;
         }
-        if (bot.ownerConfirmedAt === undefined) {
+        if (isOwner && bot.ownerConfirmedAt === undefined) {
           await this.options.registry.confirmOwner(this.options.botName, event.userId);
         }
       } else {

@@ -93,6 +93,21 @@ function preview(text: string): string {
   return line.length <= LOG_PREVIEW_LENGTH ? line : `${line.slice(0, LOG_PREVIEW_LENGTH - 1)}…`;
 }
 
+function hubNotice(request: InjectRequest): string | undefined {
+  const sender = /^hub:(task|done)-(\d+)$/u.exec(request.from);
+  if (!sender) return undefined;
+  const [, kind, id] = sender;
+  const firstLine = request.text.split(/\r?\n/u, 1)[0] ?? "";
+  const title =
+    kind === "task"
+      ? /^\[허브 작업 #\d+\]\s*(.+)$/u.exec(firstLine)?.[1]
+      : /^\[허브 완료 알림\]\s*#\d+\s+"(.+?)"\s*—/u.exec(firstLine)?.[1];
+  const status = kind === "done" ? "허브 결과" : "허브";
+  const clean = title?.replace(/[<>*_~`@]/gu, "").trim();
+  const short = clean ? Array.from(clean).slice(0, 120).join("") : undefined;
+  return `**${status} #${id}${short ? ` · ${short}` : ""}**`;
+}
+
 export class InjectService {
   constructor(private readonly options: InjectServiceOptions) {}
 
@@ -122,12 +137,14 @@ export class InjectService {
       return failure("RATE_LIMITED", "Inject request was rate-limited.", decision.reason);
     }
 
+    const visibleText = hubNotice(request);
     let receipt: DiscordInjectedReceipt;
     try {
       receipt = await this.options.agent.injectTurn({
         channelId,
         authorId: snapshot.botUserId,
         text: formatInjectedText(request),
+        ...(visibleText === undefined ? {} : { visibleText }),
         ...(announceChannelId === undefined ? {} : { announceChannelId }),
         ...(request.newThread ? { freshThread: true } : {}),
         ...(request.mode === "interrupt"
@@ -188,7 +205,7 @@ export class InjectService {
     const mode = request.mode === "interrupt" ? "끼어들기" : "대기열";
     const announce = announceChannelId === undefined ? "" : ` · 결과 → <#${announceChannelId}>`;
     const fresh = request.newThread ? " · 새 스레드" : "";
-    const content = `${request.from} → ${this.options.botName} (${mode}${fresh}${announce}): ${preview(request.text)}\n${link}`;
+    const content = `${request.from} → ${this.options.botName} (${mode}${fresh}${announce}): ${preview(hubNotice(request) ?? request.text)}\n${link}`;
     try {
       await this.options.log.sendMessage(logChannelId, { content });
     } catch (error) {

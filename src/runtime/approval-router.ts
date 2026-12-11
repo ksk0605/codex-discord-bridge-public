@@ -48,6 +48,7 @@ export interface ApprovalRouterRequest<Method extends string = string> {
 
 export interface ApprovalRouterOptions {
   readonly ownerId: string;
+  readonly approverIds?: readonly string[];
   readonly discord: ApprovalDiscordPort;
   readonly timeoutMs?: number;
   readonly maxPending?: number;
@@ -113,6 +114,7 @@ function responseFor(
 
 export class ApprovalRouter {
   private readonly ownerId: string;
+  private readonly approverIds: ReadonlySet<string>;
   private readonly discord: ApprovalDiscordPort;
   private readonly timeoutMs: number;
   private readonly maxPending: number;
@@ -120,6 +122,7 @@ export class ApprovalRouter {
 
   constructor(options: ApprovalRouterOptions) {
     this.ownerId = boundedId(options.ownerId, "owner ID");
+    this.approverIds = new Set([this.ownerId, ...(options.approverIds ?? [])]);
     this.discord = options.discord;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxPending = options.maxPending ?? MAX_PENDING;
@@ -183,7 +186,8 @@ export class ApprovalRouter {
   }
 
   handleInteraction(interaction: ApprovalInteraction): boolean {
-    if (interaction.userId !== this.ownerId || interaction.messageId.length > MAX_ID) return false;
+    if (!this.approverIds.has(interaction.userId) || interaction.messageId.length > MAX_ID)
+      return false;
     const record = this.pending.get(idKey(interaction.requestId));
     if (record === undefined || record.messageId !== interaction.messageId) return false;
     this.complete(

@@ -309,7 +309,7 @@ function fixture(
   initial = document(),
   attachmentStoreOverride?: Partial<DiscordAttachmentStorePort>,
   observationOverride?: Partial<DiscordObservationIngress>,
-  adapterOptions: { approvalChannelId?: string } = {},
+  adapterOptions: { approvalChannelId?: string; approverIds?: readonly string[] } = {},
 ) {
   let current = initial;
   const transport = new FakeTransport();
@@ -1372,6 +1372,58 @@ describe("DiscordGatewayAdapter", () => {
       action: "allow",
     });
     expect(respond).toHaveBeenLastCalledWith("승인했습니다.");
+  });
+
+  it("accepts a listed approver's click in the shared approval channel but not elsewhere", async () => {
+    const APPROVALS = "200000000000000099";
+    const APPROVER = "100000000000000077";
+    const context = fixture(document(), undefined, undefined, {
+      approvalChannelId: APPROVALS,
+      approverIds: [APPROVER],
+    });
+    const noticeMessage = await context.adapter.sendGuardianOverride({
+      ownerId: OWNER,
+      requestId: "guardian:review-2",
+      botName: "bot-one",
+      actionType: "command",
+      summary: "echo hi",
+      expiresInMinutes: 30,
+    });
+    const posted = context.transport.sent.at(-1) as { buttons?: { customId: string }[] };
+    const customId = posted.buttons?.[0]?.customId.replace(/:allow$/u, "");
+    const respond = vi.fn(async () => undefined);
+    const click = { customId: `${customId}:allow`, messageId: noticeMessage, respond };
+
+    await context.adapter.handleButton({
+      ...click,
+      channelId: DM,
+      location: "dm",
+      userId: APPROVER,
+    });
+    expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+
+    await context.adapter.handleButton({
+      ...click,
+      channelId: APPROVALS,
+      location: "guild",
+      guildId: "300000000000000001",
+      userId: "100000000000000078",
+    });
+    expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+
+    await context.adapter.handleButton({
+      ...click,
+      channelId: APPROVALS,
+      location: "guild",
+      guildId: "300000000000000001",
+      userId: APPROVER,
+    });
+    expect(context.approval.handleInteraction).toHaveBeenCalledWith({
+      requestId: "guardian:review-2",
+      messageId: noticeMessage,
+      userId: APPROVER,
+      action: "allow",
+    });
   });
 });
 

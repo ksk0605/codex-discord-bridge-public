@@ -78,6 +78,33 @@ describe("InjectService", () => {
     expect(turn?.text).toContain("아침 브리핑 만들어서 올려");
   });
 
+  it("separates the visible hub notice from the unchanged agent payload", async () => {
+    const context = fixture();
+    await context.service.handle(
+      request({
+        from: "hub:task-2680",
+        text: "[허브 작업 #2680] 교구 전체공지 기준 반영\n상세 내부 절차\ntask_claim(id=2680)",
+      }),
+    );
+    const turn = context.turns[0];
+    expect(turn?.visibleText).toBe("**허브 #2680 · 교구 전체공지 기준 반영**");
+    expect(turn?.text).toContain(INJECT_MARKER);
+    expect(turn?.text).toContain("상세 내부 절차");
+    expect(turn?.text).toContain("task_claim(id=2680)");
+  });
+
+  it("spares the completion notice body from Discord", async () => {
+    const context = fixture();
+    await context.service.handle(
+      request({
+        from: "hub:done-2680",
+        text: '[허브 완료 알림] #2680 "공지 정책 반영" — done, 상세 내부 결과',
+      }),
+    );
+    expect(context.turns[0]?.visibleText).toBe("**허브 결과 #2680 · 공지 정책 반영**");
+    expect(context.turns[0]?.text).toContain("상세 내부 결과");
+  });
+
   it("tells the receiving agent which hop to use when it passes work on", async () => {
     const context = fixture();
 
