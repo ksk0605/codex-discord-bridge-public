@@ -12,6 +12,8 @@ import {
   type ClientRequestResult,
   clientNotificationSchemas,
   clientRequestSchemas,
+  isApprovalRequestMethod,
+  isNonApprovalServerRequestMethod,
   type MvpApprovalAction,
   methodNotSupportedResponse,
   type NonApprovalServerRequestMethod,
@@ -22,6 +24,7 @@ import {
   type ServerNotificationParams,
   type ServerRequestMethod,
   type ServerRequestParams,
+  ServerRequestResolvedNotificationSchema,
   type ServerRequestResult,
   serverNotificationSchemas,
   serverRequestSchemas,
@@ -47,6 +50,8 @@ const BEST_EFFORT_PROGRESS_NOTIFICATION_METHODS = [
   "item/commandExecution/outputDelta",
   "warning",
   "item/autoApprovalReview/completed",
+  "serverRequest/resolved",
+  "thread/status/changed",
 ] as const satisfies readonly ServerNotificationMethod[];
 type BestEffortProgressNotificationMethod =
   (typeof BEST_EFFORT_PROGRESS_NOTIFICATION_METHODS)[number];
@@ -98,17 +103,29 @@ export function appServerRequestDelivery(error: unknown): AppServerRequestDelive
 type NotificationListener<Method extends ServerNotificationMethod> = (
   params: ServerNotificationParams<Method>,
 ) => void;
-type ServerRequestHandler<Method extends NonApprovalServerRequestMethod> = (
-  params: ServerRequestParams<Method>,
-) => Promise<ServerRequestResult<Method>> | ServerRequestResult<Method>;
-export interface ApprovalRequestContext<Method extends ApprovalRequestMethod> {
+export interface ServerRequestContext<Method extends ServerRequestMethod> {
   readonly id: string | number;
   readonly method: Method;
+  readonly signal: AbortSignal;
 }
+type ServerRequestHandler<Method extends NonApprovalServerRequestMethod> = (
+  params: ServerRequestParams<Method>,
+  context: ServerRequestContext<Method>,
+) => Promise<ServerRequestResult<Method>> | ServerRequestResult<Method>;
+export type ApprovalRequestContext<Method extends ApprovalRequestMethod> = Omit<
+  ServerRequestContext<Method>,
+  "signal"
+>;
 type ApprovalRequestHandler<Method extends ApprovalRequestMethod> = (
   params: ServerRequestParams<Method>,
   context: ApprovalRequestContext<Method>,
 ) => Promise<MvpApprovalAction> | MvpApprovalAction;
+
+interface ActiveServerRequest {
+  threadId?: string;
+  resolved: boolean;
+  readonly controller: AbortController;
+}
 
 interface PendingRequest {
   method: ClientRequestMethod;
@@ -285,9 +302,12 @@ export class AppServerClient {
   private readonly reader: ReadlineInterface;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly notificationListeners = new Map<string, Set<(params: unknown) => void>>();
-  private readonly requestHandlers = new Map<string, (params: unknown) => unknown>();
+  private readonly requestHandlers = new Map<
+    string,
+    (params: unknown, context: ServerRequestContext<NonApprovalServerRequestMethod>) => unknown
+  >();
   private readonly approvalRequestHandlers = new Map<string, (params: unknown) => unknown>();
-  private readonly activeServerRequestIds = new Set<string>();
+  private readonly activeServerRequestIds = new Map<string, ActiveServerRequest>();
   private readonly retiredRequestIds = new Set<string>();
   private readonly queuedRequestWrites = new Map<string, QueuedWriteEntry>();
 
@@ -609,13 +629,19 @@ export class AppServerClient {
     method: Method,
     handler: ServerRequestHandler<Method>,
   ): () => void {
-    if (method !== "item/tool/call") {
+    if (!isNonApprovalServerRequestMethod(method)) {
       throw new BridgeError(
         "INVALID_ARGUMENT",
         "Approval methods require handleApprovalRequest().",
       );
     }
-    this.requestHandlers.set(method, handler as (params: unknown) => unknown);
+    this.requestHandlers.set(
+      method,
+      handler as (
+        params: unknown,
+        context: ServerRequestContext<NonApprovalServerRequestMethod>,
+      ) => unknown,
+    );
     return () => {
       if (this.requestHandlers.get(method) === handler) {
         this.requestHandlers.delete(method);
@@ -627,7 +653,7 @@ export class AppServerClient {
     method: Method,
     handler: ApprovalRequestHandler<Method>,
   ): () => void {
-    if ((method as string) === "item/tool/call" || !Object.hasOwn(serverRequestSchemas, method)) {
+    if (!isApprovalRequestMethod(method)) {
       throw new BridgeError("INVALID_ARGUMENT", "Invalid App Server approval method.");
     }
     this.approvalRequestHandlers.set(method, handler as (params: unknown) => unknown);
@@ -684,6 +710,7 @@ export class AppServerClient {
     this.notificationListeners.clear();
     this.requestHandlers.clear();
     this.approvalRequestHandlers.clear();
+    for (const active of this.activeServerRequestIds.values()) active.controller.abort();
     this.activeServerRequestIds.clear();
     this.retiredRequestIds.clear();
   }
@@ -886,6 +913,16 @@ export class AppServerClient {
       this.failTransport(runtimeError(`Codex App Server sent invalid ${knownMethod} parameters.`));
       return;
     }
+    if (knownMethod === "serverRequest/resolved") {
+      const resolved = ServerRequestResolvedNotificationSchema.safeParse(params);
+      if (resolved.success) {
+        const active = this.activeServerRequestIds.get(requestKey(resolved.data.requestId));
+        if (active?.threadId === resolved.data.threadId) {
+          active.resolved = true;
+          active.controller.abort();
+        }
+      }
+    }
     for (const listener of this.notificationListeners.get(knownMethod) ?? []) {
       try {
         listener(parsed.data);
@@ -913,7 +950,8 @@ export class AppServerClient {
       );
       return;
     }
-    this.activeServerRequestIds.add(key);
+    const active: ActiveServerRequest = { resolved: false, controller: new AbortController() };
+    this.activeServerRequestIds.set(key, active);
     const method = envelope.method;
     if (!Object.hasOwn(serverRequestSchemas, method)) {
       void this.respondToServerRequest(key, methodNotSupportedResponse(id));
@@ -931,8 +969,14 @@ export class AppServerClient {
       this.failTransport(runtimeError(`Codex App Server sent invalid ${knownMethod} parameters.`));
       return;
     }
-    if (knownMethod !== "item/tool/call") {
-      const approvalMethod = knownMethod as ApprovalRequestMethod;
+    const params = parsedParams.data;
+    if ("threadId" in params && typeof params.threadId === "string") {
+      active.threadId = params.threadId;
+    } else if ("conversationId" in params && typeof params.conversationId === "string") {
+      active.threadId = params.conversationId;
+    }
+    if (isApprovalRequestMethod(knownMethod)) {
+      const approvalMethod = knownMethod;
       const handler = this.approvalRequestHandlers.get(approvalMethod);
       if (handler === undefined) {
         void this.respondToServerRequest(
@@ -956,7 +1000,13 @@ export class AppServerClient {
       return;
     }
 
-    void this.runServerRequestHandler(key, id, handler, schemas.result, parsedParams.data);
+    void this.runServerRequestHandler(
+      key,
+      { id, method: knownMethod, signal: active.controller.signal },
+      handler,
+      schemas.result,
+      params,
+    );
   }
 
   private async runApprovalRequestHandler<Method extends ApprovalRequestMethod>(
@@ -977,14 +1027,18 @@ export class AppServerClient {
 
   private async runServerRequestHandler(
     key: string,
-    id: string | number,
-    handler: (params: unknown) => unknown,
+    context: ServerRequestContext<NonApprovalServerRequestMethod>,
+    handler: (
+      params: unknown,
+      context: ServerRequestContext<NonApprovalServerRequestMethod>,
+    ) => unknown,
     resultSchema: ZodType,
     params: unknown,
   ): Promise<void> {
+    const { id } = context;
     let response: object = requestFailedResponse(id);
     try {
-      const result = await handler(params);
+      const result = await handler(params, context);
       const parsedResult = resultSchema.safeParse(result);
       if (parsedResult.success) {
         response = { id, result: parsedResult.data };
@@ -996,8 +1050,10 @@ export class AppServerClient {
   }
 
   private async respondToServerRequest(key: string, message: object): Promise<void> {
+    const active = this.activeServerRequestIds.get(key);
+    if (active === undefined) return;
     try {
-      await this.enqueueMessage(message);
+      if (!active.resolved) await this.enqueueMessage(message);
     } catch (error) {
       this.failTransport(error as BridgeError);
     } finally {

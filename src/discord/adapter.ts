@@ -27,6 +27,8 @@ import type {
   AgentRuntimeOutput,
   ModelSelection,
   ReasoningSelection,
+  TurnSteerOrigin,
+  TurnSteerTarget,
 } from "../runtime/agent-runtime.js";
 import type {
   ApprovalInteraction,
@@ -45,20 +47,13 @@ import type { TurnInput } from "../runtime/turn-queue.js";
 import { accessPolicyRevision } from "../storage/registry.js";
 import { type DiscordAccessEvent, evaluateDiscordAccess } from "./access.js";
 import type { DiscordAttachmentStorePort, DiscordMessageAttachment } from "./attachments.js";
+import { type CodexSubcommand, MAX_STEER_TEXT_LENGTH } from "./commands.js";
 import { redactDiscordSecrets } from "./format.js";
 import { chunkDiscordMarkdown } from "./markdown-tables.js";
+import type { DiscordQuestionRouter } from "./question-router.js";
 
 export type DiscordLocation = "dm" | "guild" | "thread";
-export type CodexCommandName =
-  | "status"
-  | "models"
-  | "model"
-  | "reasoning"
-  | "new"
-  | "interrupt"
-  | "spawn"
-  | "stop"
-  | "restart";
+export type CodexCommandName = CodexSubcommand;
 
 interface DiscordLocatedEvent {
   readonly channelId: string;
@@ -74,6 +69,7 @@ export interface DiscordMessageEvent extends DiscordLocatedEvent {
   readonly authorIsSystem: boolean;
   readonly content: string;
   readonly mentionsBot: boolean;
+  readonly replyToMessageId?: string;
   readonly attachments: readonly DiscordMessageAttachment[];
   readonly threadOwnerId?: string;
 }
@@ -87,6 +83,7 @@ export interface DiscordCommandEvent extends DiscordLocatedEvent {
   readonly workspace?: string;
   readonly name?: string;
   readonly effort?: string;
+  readonly text?: string;
   acknowledge(): Promise<void>;
   respond(content: string): Promise<void>;
 }
@@ -101,7 +98,7 @@ export interface DiscordButtonEvent extends DiscordLocatedEvent {
 export interface DiscordButtonPayload {
   readonly customId: string;
   readonly label: string;
-  readonly style: "success" | "danger";
+  readonly style: "success" | "danger" | "secondary";
 }
 
 export interface DiscordMessagePayload {
@@ -168,7 +165,11 @@ export interface DiscordGatewayTransport {
     payload: DiscordMessagePayload,
   ): Promise<{ id: string; guildId?: string }>;
   sendFile(channelId: string, payload: DiscordFilePayload): Promise<{ id: string }>;
-  sendDirectMessage(userId: string, payload: DiscordMessagePayload): Promise<{ id: string }>;
+  sendDirectMessage(
+    userId: string,
+    payload: DiscordMessagePayload,
+  ): Promise<{ id: string; channelId?: string }>;
+  clearApprovalControls?(channelId: string, messageId: string): Promise<void>;
   createProgressThread(
     channelId: string,
     sourceMessageId: string,
@@ -228,6 +229,12 @@ export interface DiscordAgentRuntime {
   readonly queue: { depth(): number };
   enqueue(input: TurnInput): Promise<void>;
   interrupt(): Promise<void>;
+  getSteerTarget?(origin: TurnSteerOrigin): TurnSteerTarget | undefined;
+  steer?(
+    origin: TurnSteerOrigin,
+    text: string,
+    target: TurnSteerTarget,
+  ): Promise<{ turnId: string }>;
   newSession(confirm: boolean, creationKey: string): Promise<{ threadId: string }>;
   modelStatus(): ModelSettingsStatus;
   listModels(): readonly ModelSummary[];
@@ -274,6 +281,10 @@ export interface DiscordGatewayAdapterOptions {
   readonly runtime: DiscordAgentRuntime;
   readonly manager: DiscordAgentManager;
   readonly approval: Pick<ApprovalRouter, "handleInteraction">;
+  readonly questions?: Pick<DiscordQuestionRouter, "handleReply">;
+  readonly resolveApprovalSource?: (
+    notice: ApprovalNotice,
+  ) => Promise<Pick<TurnProgressSource, "channelId" | "messageId"> | undefined>;
   readonly observation?: DiscordObservationIngress;
   readonly attachmentStore?: DiscordAttachmentStorePort;
   readonly createPairingCode?: () => string;
@@ -308,7 +319,12 @@ export interface DiscordIngressDiagnostic {
 
 interface PendingApprovalButton {
   readonly requestId: RequestId;
-  readonly messageId: string;
+  readonly threadId?: string;
+  messageId?: string;
+  channelId?: string;
+  deliveryChannelId?: string;
+  readonly expiresAt?: number;
+  readonly canAllowFuture: boolean;
 }
 
 const DEFAULT_TYPING_INTERVAL_MS = 8_000;
@@ -542,16 +558,35 @@ function formatModelList(models: readonly ModelSummary[]): string {
   );
 }
 
-function approvalText(notice: ApprovalNotice): string {
+function approvalText(notice: ApprovalNotice, maxOutputLength: number): string {
   const details = [
     `Codex approval requested: ${notice.method}`,
     `Thread: ${notice.threadId}`,
     `Turn: ${notice.turnId}`,
     `Item: ${notice.itemId}`,
+    ...(notice.network === undefined
+      ? []
+      : [`Network: ${notice.network.host} (${notice.network.protocol})`]),
     ...(notice.command === undefined ? [] : [`Command: ${notice.command}`]),
     ...(notice.cwd === undefined ? [] : [`Working directory: ${notice.cwd}`]),
   ].join("\n");
-  return redactDiscordSecrets(details, { maxOutputLength: MAX_COMMAND_RESPONSE });
+  return redactDiscordSecrets(details, { maxOutputLength });
+}
+
+function approvalRulePreview(prefix: readonly string[] | undefined): string | undefined {
+  if (prefix === undefined) return undefined;
+  const raw = JSON.stringify(prefix);
+  if (raw.length > 1_000 || /[\p{Cf}]/u.test(raw) || redactDiscordSecrets(raw) !== raw) {
+    return undefined;
+  }
+  const rendered = raw.replace(/`/gu, "\\u0060");
+  if (rendered.length > 1_000) return undefined;
+  return [
+    "앞으로도 허용: 이 인자 목록으로 시작하는 명령의 실행 규칙을 저장합니다.",
+    "```json",
+    rendered,
+    "```",
+  ].join("\n");
 }
 
 function guardianOverrideText(notice: GuardianOverrideNotice): string {
@@ -699,6 +734,9 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       });
       if (decision.action === "drop") {
         this.recordIngress(event, "ignored", { stage: "access" });
+        if (decision.reason === "mention-required" && event.authorId === bot.ownerUserId) {
+          await this.answerQuestion(event, bot.ownerUserId);
+        }
         return;
       }
       if (decision.action === "pair") {
@@ -713,6 +751,7 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       sourceAllowed = true;
       this.recordIngress(event, "authorized");
       stage = "prepare";
+      if (await this.answerQuestion(event, bot.ownerUserId)) return;
       if (event.content.length === 0 && event.attachments.length === 0) return;
       progressSource = observationSource(event);
       if (await this.observation.isProgressOnlyThread(progressSource)) {
@@ -943,6 +982,16 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
 
   async handleCommand(event: DiscordCommandEvent): Promise<void> {
     try {
+      const steerOrigin: TurnSteerOrigin | undefined =
+        event.subcommand === "steer"
+          ? {
+              channelId: event.channelId,
+              authorId: event.userId,
+              ...(event.guildId === undefined ? {} : { guildId: event.guildId }),
+            }
+          : undefined;
+      const steerTarget =
+        steerOrigin === undefined ? undefined : this.options.runtime.getSteerTarget?.(steerOrigin);
       const { bot, policy } = await this.snapshot();
       const decision = evaluateDiscordAccess({
         bot,
@@ -984,6 +1033,24 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
         case "new":
           result = await this.options.runtime.newSession(event.confirm === true, randomUUID());
           break;
+        case "steer": {
+          if (
+            steerOrigin === undefined ||
+            steerTarget === undefined ||
+            this.options.runtime.steer === undefined
+          ) {
+            result = "이 채널에서 정정할 수 있는 진행 중인 작업이 없습니다.";
+            break;
+          }
+          const text = event.text?.trim();
+          if (!text || text.length > MAX_STEER_TEXT_LENGTH) {
+            result = `정정 내용을 1–${MAX_STEER_TEXT_LENGTH}자로 입력해 주세요.`;
+            break;
+          }
+          await this.options.runtime.steer(steerOrigin, text, steerTarget);
+          result = "정정을 진행 중인 작업에 전달했습니다.";
+          break;
+        }
         case "interrupt":
           await this.options.runtime.interrupt();
           result = { interrupted: true };
@@ -1006,6 +1073,12 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       await event.respond(commandResult(result));
     } catch (error) {
       this.reportError(error);
+      if (event.subcommand === "steer") {
+        await event
+          .respond("정정을 전달하지 못했습니다. 진행 중인 작업과 원래 채널을 확인해 주세요.")
+          .catch((sendError) => this.reportError(sendError));
+        return;
+      }
       const response =
         error instanceof BridgeError &&
         error.code === "CONFLICT" &&
@@ -1019,36 +1092,35 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
   async handleButton(event: DiscordButtonEvent): Promise<void> {
     try {
       const { bot, policy } = await this.snapshot();
-      const approvalChannelId = this.options.approvalChannelId;
-      if (approvalChannelId !== undefined && event.channelId === approvalChannelId) {
-        // Shared approval channel: Discord authenticates the clicker, so an approver's click
-        // there is as strong as a DM. It also confirms ownership like a first owner DM.
-        const isOwner = event.userId === bot.ownerUserId;
-        const isApprover = isOwner || (this.options.approverIds ?? []).includes(event.userId);
-        if (!isApprover || event.userId === bot.botUserId) {
-          await event.respond("이 승인 요청을 처리할 권한이 없습니다.");
-          return;
-        }
-        if (isOwner && bot.ownerConfirmedAt === undefined) {
-          await this.options.registry.confirmOwner(this.options.botName, event.userId);
-        }
-      } else {
-        const decision = evaluateDiscordAccess({
-          bot,
-          policy,
-          event: accessEvent("approval", event, event.userId, event.customId),
-          now: this.now(),
-        });
-        if (decision.action !== "deliver") {
-          await event.respond("이 승인 요청을 처리할 권한이 없습니다.");
-          return;
-        }
-      }
-
       const parsed = this.parseApprovalButton(event.customId);
       const pending = parsed === undefined ? undefined : this.pendingApprovals.get(parsed.baseId);
-      if (parsed === undefined || pending === undefined || pending.messageId !== event.messageId) {
+      if (
+        parsed === undefined ||
+        pending === undefined ||
+        pending.messageId !== event.messageId ||
+        (parsed.action === "allow-future" && !pending.canAllowFuture) ||
+        (pending.channelId !== undefined && pending.channelId !== event.channelId) ||
+        (pending.expiresAt !== undefined && pending.expiresAt <= this.now())
+      ) {
         await event.respond("유효하지 않거나 만료된 승인 요청입니다.");
+        return;
+      }
+
+      const inApprovalChannel = pending.channelId !== undefined && event.location !== "dm";
+      const isOwner = event.userId === bot.ownerUserId;
+      const sharedApprover =
+        event.channelId === this.options.approvalChannelId &&
+        (this.options.approverIds ?? []).includes(event.userId);
+      const approvedOwner = inApprovalChannel
+        ? (isOwner || sharedApprover) && event.userId !== bot.botUserId
+        : evaluateDiscordAccess({
+            bot,
+            policy,
+            event: accessEvent("approval", event, event.userId, event.customId),
+            now: this.now(),
+          }).action === "deliver";
+      if (!approvedOwner) {
+        await event.respond("이 승인 요청을 처리할 권한이 없습니다.");
         return;
       }
       const interaction: ApprovalInteraction = {
@@ -1057,12 +1129,29 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
         userId: event.userId,
         action: parsed.action,
       };
-      if (!this.options.approval.handleInteraction(interaction)) {
+      const decision = this.options.approval.handleInteraction(interaction);
+      if (decision === false) {
         await event.respond("유효하지 않거나 만료된 승인 요청입니다.");
         return;
       }
       this.pendingApprovals.delete(parsed.baseId);
-      await event.respond(parsed.action === "allow" ? "승인했습니다." : "거부했습니다.");
+      if (inApprovalChannel && isOwner && bot.ownerConfirmedAt === undefined) {
+        await this.options.registry
+          .confirmOwner(this.options.botName, event.userId)
+          .catch((error) => this.reportError(error));
+      }
+      void this.clearApprovalControls(event.channelId, event.messageId);
+      await event.respond(
+        decision === "acceptWithExecpolicyAmendment"
+          ? "앞으로도 허용할 규칙을 Codex에 전달했습니다."
+          : decision === "accept"
+            ? "승인했습니다."
+            : parsed.action === "deny"
+              ? "거부했습니다."
+              : parsed.action === "allow-future"
+                ? "이 요청은 앞으로도 허용으로 처리되지 않았습니다."
+                : "이 요청은 일회 승인으로 처리되지 않았습니다.",
+      );
     } catch (error) {
       this.reportError(error);
       await event.respond("승인 요청을 처리하지 못했습니다.").catch(() => undefined);
@@ -1173,19 +1262,117 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
   }
 
   async sendApproval(notice: ApprovalNotice): Promise<string> {
+    for (const [id, pending] of this.pendingApprovals) {
+      if (pending.expiresAt !== undefined && pending.expiresAt <= this.now()) {
+        this.pendingApprovals.delete(id);
+      }
+    }
     if (this.pendingApprovals.size >= MAX_PENDING_APPROVAL_BUTTONS) {
       throw new BridgeError("CONFLICT", "Too many pending Discord approval buttons.");
     }
     const baseId = `${APPROVAL_BUTTON_PREFIX}${randomUUID()}`;
-    const sent = await this.postToOwner(notice.ownerId, {
-      content: `**${this.options.botName}** — ${approvalText(notice)}`,
-      buttons: [
-        { customId: `${baseId}:allow`, label: "Allow", style: "success" },
-        { customId: `${baseId}:deny`, label: "Deny", style: "danger" },
-      ],
+    const rule = approvalRulePreview(notice.execpolicyAmendment);
+    const pending: PendingApprovalButton = {
+      requestId: notice.requestId,
+      threadId: notice.threadId,
+      canAllowFuture: rule !== undefined,
+      ...(notice.expiresAt === undefined ? {} : { expiresAt: notice.expiresAt }),
+    };
+    this.pendingApprovals.set(baseId, pending);
+    const source = await this.options.resolveApprovalSource?.(notice).catch((error) => {
+      this.reportError(error);
+      return undefined;
     });
-    this.pendingApprovals.set(baseId, { requestId: notice.requestId, messageId: sent.id });
-    return sent.id;
+    if (!this.pendingApprovals.has(baseId)) {
+      throw new BridgeError("CONFLICT", "The approval request has already been resolved.");
+    }
+    const botPrefix = `**${this.options.botName}** — `;
+    const details = approvalText(
+      notice,
+      MAX_COMMAND_RESPONSE - botPrefix.length - (rule === undefined ? 0 : rule.length + 2),
+    );
+    const buttons: DiscordButtonPayload[] = [
+      { customId: `${baseId}:allow`, label: "이번만 승인", style: "success" },
+    ];
+    if (rule !== undefined) {
+      buttons.push({
+        customId: `${baseId}:allow-future`,
+        label: "앞으로도 허용",
+        style: "secondary",
+      });
+    }
+    buttons.push({ customId: `${baseId}:deny`, label: "거부", style: "danger" });
+    const payload: DiscordMessagePayload = {
+      content: `${botPrefix}${rule === undefined ? details : `${details}\n\n${rule}`}`,
+      ...(source === undefined ? {} : { replyToMessageId: source.messageId }),
+      buttons,
+    };
+    try {
+      const sent: { readonly id: string; readonly channelId?: string } =
+        source === undefined
+          ? await this.postToOwner(notice.ownerId, payload)
+          : {
+              ...(await this.options.transport.sendMessage(source.channelId, payload)),
+              channelId: source.channelId,
+            };
+      const deliveryChannelId = sent.channelId;
+      if (!this.pendingApprovals.has(baseId)) {
+        await this.clearApprovalControls(deliveryChannelId, sent.id);
+        return sent.id;
+      }
+      pending.messageId = sent.id;
+      if (sent.channelId !== undefined) pending.channelId = sent.channelId;
+      if (deliveryChannelId !== undefined) pending.deliveryChannelId = deliveryChannelId;
+      return sent.id;
+    } catch (error) {
+      this.pendingApprovals.delete(baseId);
+      throw error;
+    }
+  }
+
+  async resolveApproval(threadId: string, requestId: RequestId): Promise<void> {
+    const deliveries: Promise<void>[] = [];
+    for (const [key, card] of this.pendingApprovals) {
+      if (card.threadId !== threadId || card.requestId !== requestId) continue;
+      this.pendingApprovals.delete(key);
+      deliveries.push(this.clearApprovalControls(card.deliveryChannelId, card.messageId));
+    }
+    await Promise.all(deliveries);
+  }
+
+  async clearApprovalCards(): Promise<void> {
+    const cards = [...this.pendingApprovals.values()];
+    this.pendingApprovals.clear();
+    await Promise.all(
+      cards.map((card) => this.clearApprovalControls(card.deliveryChannelId, card.messageId)),
+    );
+  }
+
+  private async clearApprovalControls(channelId?: string, messageId?: string): Promise<void> {
+    if (channelId === undefined || messageId === undefined) return;
+    await this.options.transport
+      .clearApprovalControls?.(channelId, messageId)
+      .catch((error) => this.reportError(error));
+  }
+
+  private async answerQuestion(
+    event: DiscordMessageEvent,
+    currentOwnerId: string,
+  ): Promise<boolean> {
+    if (event.replyToMessageId === undefined) return false;
+    const content = this.options.questions?.handleReply({
+      channelId: event.channelId,
+      replyToMessageId: event.replyToMessageId,
+      authorId: event.authorId,
+      currentOwnerId,
+      content: event.content,
+    });
+    if (content === undefined) return false;
+    await this.options.transport.sendMessage(event.channelId, {
+      content,
+      replyToMessageId: event.id,
+    });
+    return true;
   }
 
   async sendGuardianOverride(notice: GuardianOverrideNotice): Promise<string> {
@@ -1200,7 +1387,15 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
         { customId: `${baseId}:deny`, label: "무시", style: "danger" },
       ],
     });
-    this.pendingApprovals.set(baseId, { requestId: notice.requestId, messageId: sent.id });
+    this.pendingApprovals.set(baseId, {
+      requestId: notice.requestId,
+      messageId: sent.id,
+      canAllowFuture: false,
+      expiresAt: this.now() + notice.expiresInMinutes * 60_000,
+      ...(sent.channelId === undefined
+        ? {}
+        : { channelId: sent.channelId, deliveryChannelId: sent.channelId }),
+    });
     return sent.id;
   }
 
@@ -1216,7 +1411,7 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
   private async postToOwner(
     ownerId: string,
     payload: DiscordMessagePayload,
-  ): Promise<{ id: string }> {
+  ): Promise<{ id: string; channelId?: string }> {
     const channelId = this.options.approvalChannelId;
     if (channelId === undefined) return this.options.transport.sendDirectMessage(ownerId, payload);
     try {
@@ -1235,7 +1430,7 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
           `https://discord.com/channels/${sent.guildId}/${channelId}/${sent.id}`,
         );
       }
-      return sent;
+      return { ...sent, channelId };
     } catch (error) {
       // Never lose an approval because the bot cannot post in the shared channel.
       this.reportError(error);
@@ -1375,8 +1570,8 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
 
   private parseApprovalButton(
     customId: string,
-  ): { baseId: string; action: "allow" | "deny" } | undefined {
-    for (const action of ["allow", "deny"] as const) {
+  ): { baseId: string; action: ApprovalInteraction["action"] } | undefined {
+    for (const action of ["allow", "allow-future", "deny"] as const) {
       const suffix = `:${action}`;
       if (customId.startsWith(APPROVAL_BUTTON_PREFIX) && customId.endsWith(suffix)) {
         return { baseId: customId.slice(0, -suffix.length), action };
@@ -1480,10 +1675,13 @@ function componentsFor(buttons: readonly DiscordButtonPayload[] | undefined) {
   const row = new ActionRowBuilder<ButtonBuilder>();
   row.addComponents(
     buttons.map((button) =>
-      new ButtonBuilder()
-        .setCustomId(button.customId)
-        .setLabel(button.label)
-        .setStyle(button.style === "success" ? ButtonStyle.Success : ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(button.customId).setLabel(button.label).setStyle(
+        {
+          success: ButtonStyle.Success,
+          danger: ButtonStyle.Danger,
+          secondary: ButtonStyle.Secondary,
+        }[button.style],
+      ),
     ),
   );
   return [row];
@@ -1521,6 +1719,9 @@ export class DiscordJsGatewayTransport implements DiscordGatewayTransport {
         authorIsSystem: message.author.system,
         content: message.content,
         mentionsBot: this.client.user !== null && message.mentions.users.has(this.client.user.id),
+        ...(message.reference?.messageId == null
+          ? {}
+          : { replyToMessageId: message.reference.messageId }),
         attachments: [...message.attachments.values()].map((attachment) => ({
           id: attachment.id,
           filename: attachment.name,
@@ -1553,6 +1754,7 @@ export class DiscordJsGatewayTransport implements DiscordGatewayTransport {
       const workspace = subcommand === "spawn" ? interaction.options.getString("workspace") : null;
       const name = subcommand === "model" ? interaction.options.getString("name") : null;
       const effort = subcommand === "reasoning" ? interaction.options.getString("effort") : null;
+      const text = subcommand === "steer" ? interaction.options.getString("text") : null;
       const event: DiscordCommandEvent = {
         id: interaction.id,
         channelId: interaction.channelId,
@@ -1566,6 +1768,7 @@ export class DiscordJsGatewayTransport implements DiscordGatewayTransport {
         ...(workspace === null ? {} : { workspace }),
         ...(name === null ? {} : { name }),
         ...(effort === null ? {} : { effort }),
+        ...(text === null ? {} : { text }),
         acknowledge: async () => {
           if (!interaction.deferred && !interaction.replied) {
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -1859,13 +2062,22 @@ export class DiscordJsGatewayTransport implements DiscordGatewayTransport {
     return { id: sent.id };
   }
 
-  async sendDirectMessage(userId: string, payload: DiscordMessagePayload): Promise<{ id: string }> {
+  async sendDirectMessage(
+    userId: string,
+    payload: DiscordMessagePayload,
+  ): Promise<{ id: string; channelId: string }> {
     const user = await this.client.users.fetch(userId);
     const sent = await user.send({
       content: payload.content,
       components: componentsFor(payload.buttons),
     });
-    return { id: sent.id };
+    return { id: sent.id, channelId: sent.channelId };
+  }
+
+  async clearApprovalControls(channelId: string, messageId: string): Promise<void> {
+    const channel = await this.client.channels.fetch(channelId);
+    if (channel === null || !channel.isTextBased()) return;
+    await channel.messages.edit(messageId, { components: [] });
   }
 
   private emitError(error: unknown): void {

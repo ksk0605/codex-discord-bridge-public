@@ -176,13 +176,16 @@ class ImmediatePump implements ProgressPump {
   readonly terminals: RenderedTerminal[] = [];
   readonly destination: ProgressPumpDestination;
   statusMessageId: string | undefined;
+  private statusAttempted = false;
   stopped = false;
 
   constructor(destination: ProgressPumpDestination) {
     this.destination = destination;
   }
 
-  async start(initialStatus: string): Promise<void> {
+  async start(initialStatus?: string): Promise<void> {
+    if (initialStatus === undefined || this.statusAttempted) return;
+    this.statusAttempted = true;
     try {
       this.statusMessageId = (
         await this.destination.createStatus(initialStatus, new AbortController().signal)
@@ -194,6 +197,7 @@ class ImmediatePump implements ProgressPump {
 
   async push(event: RenderedProgressEvent): Promise<void> {
     this.events.push(event);
+    await this.start(`Current: ${event.text}`);
   }
 
   async heartbeat(observedAt: number): Promise<void> {
@@ -375,6 +379,22 @@ describe("DiscordProgressController destination creation", () => {
     expect(pumps).toHaveLength(1);
   });
 
+  it.each([guildSource(), dmSource()])(
+    "does not post a Discord message during preparation",
+    async (source) => {
+      const discord = transport();
+      const pumps: ImmediatePump[] = [];
+      const progress = controller(discord, { createPump: pumpFactory(pumps) });
+
+      await progress.begin(source);
+      await progress.preparing(source);
+
+      expect(discord.sendMessage).not.toHaveBeenCalled();
+      expect(pumps[0]?.events).toEqual([]);
+      expect(await journal.get(source.messageId)).toMatchObject({ state: "preparing" });
+    },
+  );
+
   it("serializes concurrent Discord redelivery into one thread creation", async () => {
     const discord = transport();
     let releaseCapabilities!: () => void;
@@ -421,7 +441,12 @@ describe("DiscordProgressController destination creation", () => {
 
     expect(discord.inspectProgressCapabilities).not.toHaveBeenCalled();
     expect(discord.createProgressThread).not.toHaveBeenCalled();
-    expect(discord.sendMessage).toHaveBeenCalledOnce();
+    expect(discord.sendMessage).not.toHaveBeenCalled();
+    await progress.preparing(source);
+    await progress.queued(source);
+    expect(discord.sendMessage).toHaveBeenCalledExactlyOnceWith(source.channelId, {
+      content: "Current: Queued",
+    });
     expect(await journal.get(source.messageId)).toMatchObject({
       destination: {
         channelId: source.channelId,
@@ -446,6 +471,9 @@ describe("DiscordProgressController destination creation", () => {
         kind: "inPlace",
       });
       expect(discord.createProgressThread).not.toHaveBeenCalled();
+      expect(discord.sendMessage).not.toHaveBeenCalled();
+      await progress.preparing(guildSource());
+      await progress.queued(guildSource());
       expect(discord.sendMessage).toHaveBeenCalledOnce();
     },
   );
@@ -455,7 +483,10 @@ describe("DiscordProgressController destination creation", () => {
     permissionDiscord.inspectProgressCapabilities.mockRejectedValue(
       new BridgeError("UNAUTHORIZED", "denied"),
     );
-    await controller(permissionDiscord, { createPump: pumpFactory([]) }).begin(guildSource());
+    const permissionProgress = controller(permissionDiscord, { createPump: pumpFactory([]) });
+    await permissionProgress.begin(guildSource());
+    await permissionProgress.preparing(guildSource());
+    await permissionProgress.queued(guildSource());
     expect(permissionDiscord.createProgressThread).not.toHaveBeenCalled();
     expect(permissionDiscord.sendMessage).toHaveBeenCalledOnce();
 
@@ -466,10 +497,14 @@ describe("DiscordProgressController destination creation", () => {
     });
     await seedThreadRecord(guildSource(SECOND_MESSAGE), "preparing", limited);
     const capacityDiscord = transport();
-    await controller(capacityDiscord, {
+    const capacityProgress = controller(capacityDiscord, {
       createPump: pumpFactory([]),
       journal: journalPort(limited),
-    }).begin(guildSource(THIRD_MESSAGE));
+    });
+    const third = guildSource(THIRD_MESSAGE);
+    await capacityProgress.begin(third);
+    await capacityProgress.preparing(third);
+    await capacityProgress.queued(third);
     expect(capacityDiscord.inspectProgressCapabilities).not.toHaveBeenCalled();
     expect(capacityDiscord.createProgressThread).not.toHaveBeenCalled();
     expect(capacityDiscord.sendMessage).toHaveBeenCalledOnce();
@@ -494,11 +529,14 @@ describe("DiscordProgressController destination creation", () => {
     });
     expect(discord.inspectProgressCapabilities).not.toHaveBeenCalled();
     expect(discord.createProgressThread).not.toHaveBeenCalled();
+    expect(discord.sendMessage).not.toHaveBeenCalled();
+    await progress.preparing(guildSource());
+    await progress.queued(guildSource());
     expect(discord.sendMessage).toHaveBeenCalledOnce();
   });
 
   it.each(["journal-and-in-place", "thread-and-in-place"] as const)(
-    "returns a no-op after %s failure and attempts one bounded parent diagnostic",
+    "attempts one bounded parent diagnostic when first status delivery fails after %s failure",
     async (mode) => {
       const discord = transport();
       const beginCreation =
@@ -518,10 +556,10 @@ describe("DiscordProgressController destination creation", () => {
         journal: journalPort(journal, { beginCreation }),
       });
 
-      await expect(progress.begin(guildSource())).resolves.toMatchObject({
-        durable: false,
-        kind: "none",
-      });
+      await expect(progress.begin(guildSource())).resolves.toMatchObject({ kind: "inPlace" });
+      expect(discord.sendMessage).not.toHaveBeenCalled();
+      await progress.preparing(guildSource());
+      await progress.queued(guildSource());
       expect(discord.sendMessage).toHaveBeenCalledTimes(2);
       expect(discord.sendMessage.mock.calls[1]?.[1]).toEqual({
         content: "Progress display is unavailable; the Codex turn will continue.",
@@ -552,9 +590,13 @@ describe("DiscordProgressController destination creation", () => {
     });
 
     await expect(progress.begin(guildSource())).resolves.toMatchObject({
-      durable: false,
-      kind: "inPlace",
+      durable: true,
+      kind: "thread",
     });
+    await progress.preparing(guildSource());
+    await progress.queued(guildSource());
+    expect(discord.sendMessage).toHaveBeenNthCalledWith(1, MESSAGE, { content: "Current: Queued" });
+    expect(discord.sendMessage).toHaveBeenNthCalledWith(2, CHANNEL, { content: "Current: Queued" });
     await progress.terminal(guildSource(), { status: "failed", type: "terminal" });
 
     expect(await journal.get(MESSAGE)).toMatchObject({

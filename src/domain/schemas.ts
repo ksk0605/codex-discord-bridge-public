@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import { z } from "zod";
 
 export const NameSchema = z
@@ -155,9 +156,15 @@ const WorkspaceProfileObjectSchema = z
   .object({
     name: NameSchema,
     cwd: z.string().min(1),
+    codexPath: boundedSetting(4096, 4096)
+      .refine(isAbsolute, "Expected an absolute Codex path")
+      .optional(),
     permissions: NameSchema.optional(),
     sandbox: z.string().min(1).optional(),
     approvalPolicy: z.string().min(1),
+    approvalsReviewer: z.enum(["user", "auto_review"]).optional(),
+    approvalChannelId: DiscordSnowflakeSchema.optional(),
+    approvalInSourceChannel: z.boolean().optional(),
     model: z.string().min(1).optional(),
     serviceTier: z.string().min(1).optional(),
     runtimeWorkspaceRoots: z.array(z.string().min(1)),

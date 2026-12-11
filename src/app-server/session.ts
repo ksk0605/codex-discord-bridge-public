@@ -174,6 +174,7 @@ const ThreadReadResponseSchema = z.object({ thread: ThreadSummarySchema }).passt
 const TurnStartResponseSchema = z
   .object({ turn: z.object({ id: TurnIdSchema }).passthrough() })
   .passthrough();
+const TurnSteerResponseSchema = z.object({ turnId: TurnIdSchema }).passthrough();
 const EmptyResponseSchema = z.object({}).passthrough();
 const DiscordTurnSourceSchema = z
   .object({
@@ -609,6 +610,7 @@ function normalizedThreadConfiguration(workspace: NormalizedWorkspace): Record<s
     cwd: workspace.cwd,
     runtimeWorkspaceRoots: [...workspace.runtimeWorkspaceRoots],
     approvalPolicy: workspace.approvalPolicy,
+    approvalsReviewer: workspace.approvalsReviewer ?? "auto_review",
     ...(workspace.permissions === undefined ? {} : { permissions: workspace.permissions }),
     ...(workspace.sandbox === undefined ? {} : { sandbox: workspace.sandbox }),
     ...(workspace.model === undefined ? {} : { model: workspace.model }),
@@ -1353,6 +1355,35 @@ export class CodexSessionService {
     });
     const parsed = parseResult(TurnStartResponseSchema, result, "turn/start");
     return { turnId: parsed.turn.id };
+  }
+
+  async steer(
+    threadIdInput: string,
+    turnIdInput: string,
+    input: string,
+  ): Promise<{ turnId: string }> {
+    const threadId = parseExternal(ThreadIdSchema, threadIdInput, "Invalid Codex thread ID.");
+    const expectedTurnId = parseExternal(TurnIdSchema, turnIdInput, "Invalid Codex turn ID.");
+    if (
+      typeof input !== "string" ||
+      input.trim().length === 0 ||
+      input.length > this.maxTurnInputCharacters
+    ) {
+      throw invalidArgument(
+        "Codex steering input must be nonempty and within the configured limit.",
+      );
+    }
+
+    const result = await this.request("turn/steer", {
+      threadId,
+      expectedTurnId,
+      input: [{ type: "text", text: input, text_elements: [] }],
+    });
+    const { turnId } = parseResult(TurnSteerResponseSchema, result, "turn/steer");
+    if (turnId !== expectedTurnId) {
+      throw runtimeError("Codex App Server acknowledged steering for a different turn.");
+    }
+    return { turnId };
   }
 
   async interrupt(threadIdInput: string, turnIdInput: string): Promise<void> {

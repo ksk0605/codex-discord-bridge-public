@@ -406,6 +406,7 @@ describe("CodexSessionService thread operations", () => {
 
     expect(excludeTurns).toBe(true);
     expect(resumeCore).toEqual(startCore);
+    expect(excludeTurns).toBe(true);
     expect(startInstructions).toBe(
       `Follow local instructions.\n\n${DISCORD_FILE_FALLBACK_INSTRUCTIONS}`,
     );
@@ -416,10 +417,27 @@ describe("CodexSessionService thread operations", () => {
       cwd: await realpath(projectDirectory),
       runtimeWorkspaceRoots: [await realpath(projectDirectory), await realpath(inboxDirectory)],
       approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
       sandbox: "workspace-write",
       model: "gpt-5",
       serviceTier: "default",
     });
+  });
+
+  it("honors an explicit workspace reviewer over the bridge default", async () => {
+    const { client, request } = clientWith(async (method, params) => {
+      if (method === "thread/resume") return { thread: { id: params.threadId } };
+      throw new Error(`Unexpected method ${method}`);
+    });
+    await sessionService(client).resume(
+      THREAD_TWO,
+      profile({ approvalsReviewer: "user" }),
+      inboxDirectory,
+    );
+    expect(request).toHaveBeenCalledWith(
+      "thread/resume",
+      expect.objectContaining({ approvalsReviewer: "user" }),
+    );
   });
 
   it("creates exactly one persisted thread and returns its nonempty ID", async () => {
@@ -1375,6 +1393,41 @@ describe("CodexSessionService turn operations", () => {
         TURN_SETTINGS,
       ),
     ).rejects.toEqual(expectBridgeCode("RUNTIME"));
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+  it("steers only the expected turn without replacing Discord source metadata", async () => {
+    const { client, request } = clientWith(async () => ({ turnId: "turn-1", futureField: true }));
+    const sessions = sessionService(client);
+
+    await expect(sessions.steer(THREAD_ONE, "turn-1", "Please correct this")).resolves.toEqual({
+      turnId: "turn-1",
+    });
+    expect(request).toHaveBeenCalledExactlyOnceWith("turn/steer", {
+      threadId: THREAD_ONE,
+      expectedTurnId: "turn-1",
+      input: [{ type: "text", text: "Please correct this", text_elements: [] }],
+    });
+  });
+
+  it("rejects invalid steering input and a mismatched App Server acknowledgement", async () => {
+    const { client, request } = clientWith(async () => ({ turnId: "different-turn" }));
+    const sessions = sessionService(client);
+
+    await expect(sessions.steer(THREAD_ONE, "turn-1", "  ")).rejects.toEqual(
+      expectBridgeCode("INVALID_ARGUMENT"),
+    );
+    await expect(sessions.steer(THREAD_ONE, "turn-1", "x".repeat(100_001))).rejects.toEqual(
+      expectBridgeCode("INVALID_ARGUMENT"),
+    );
+    await expect(sessions.steer(THREAD_ONE, "x".repeat(513), "text")).rejects.toEqual(
+      expectBridgeCode("INVALID_ARGUMENT"),
+    );
+    expect(request).not.toHaveBeenCalled();
+
+    await expect(sessions.steer(THREAD_ONE, "turn-1", "text")).rejects.toEqual(
+      expectBridgeCode("RUNTIME"),
+    );
     expect(request).toHaveBeenCalledOnce();
   });
 

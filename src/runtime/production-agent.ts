@@ -3,10 +3,12 @@ import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { AppServerClient } from "../app-server/client.js";
 import { CodexAppServerProcess } from "../app-server/process.js";
-import type {
-  ApprovalRequestMethod,
-  ServerRequestParams,
-  ServerRequestResult,
+import {
+  type ApprovalRequestMethod,
+  approvalActionForResponse,
+  type RequestId,
+  type ServerRequestParams,
+  type ServerRequestResult,
 } from "../app-server/protocol.js";
 import { CodexSessionService, projectCodexSessionEvent } from "../app-server/session.js";
 import { AtomicThreadCreationJournal } from "../app-server/thread-creation-journal.js";
@@ -31,6 +33,7 @@ import {
   AtomicProgressObservationJournal,
   type AtomicProgressObservationJournalOptions,
 } from "../discord/progress-journal.js";
+import { DiscordQuestionRouter } from "../discord/question-router.js";
 import { BridgeError } from "../domain/errors.js";
 import type { AgentBinding, RegistryDocument } from "../domain/schemas.js";
 import { injectConfigPath, loadInjectConfig } from "../inject/config.js";
@@ -189,17 +192,6 @@ function bindingRecord(document: RegistryDocument, instanceId: string): RunnerRe
   };
 }
 
-function acceptedApproval(response: unknown): "accept" | "decline" {
-  if (typeof response !== "object" || response === null || !("result" in response)) {
-    return "decline";
-  }
-  const result = response.result;
-  if (typeof result !== "object" || result === null) return "decline";
-  if ("scope" in result && result.scope === "turn") return "accept";
-  if (!("decision" in result)) return "decline";
-  return result.decision === "accept" || result.decision === "approved" ? "accept" : "decline";
-}
-
 export function createRuntimeSession(
   client: AppServerClient,
   session: CodexSessionService,
@@ -265,6 +257,7 @@ export function createRuntimeSession(
     startTurn: (threadId, input, source, settings) =>
       session.startTurn(threadId, input, source, settings),
     interrupt: (threadId, turnId) => session.interrupt(threadId, turnId),
+    steer: (threadId, expectedTurnId, input) => session.steer(threadId, expectedTurnId, input),
     start: (workspace, inbox, creationKey) => session.start(workspace, inbox, creationKey),
     onNotification,
     onSendFileRequest: (listener) => {
@@ -382,12 +375,21 @@ export function createFallbackAgentManager(
 }
 
 class RuntimeAppServer {
-  private readonly process = new CodexAppServerProcess();
+  private readonly process: CodexAppServerProcess;
   private readonly workspaceNormalizer: WorkspaceNormalizer;
   private readonly journal: AtomicThreadCreationJournal;
   private readonly approval: ApprovalRouter;
   private readonly guardian: Pick<GuardianOverrideRouter, "handleReview"> | undefined;
-  private approvalUnsubscribe: Array<() => void> = [];
+  private readonly questions: DiscordQuestionRouter;
+  private readonly resolveQuestionSource: (
+    threadId: string,
+    turnId?: string | null,
+  ) => Promise<{ channelId: string; messageId: string } | undefined>;
+  private readonly approvalCards: {
+    resolve(threadId: string, requestId: RequestId): void;
+    clear(): void;
+  };
+  private requestUnsubscribe: Array<() => void> = [];
   private runtimeSession: AgentRuntimeSession | undefined;
   private client: AppServerClient | undefined;
 
@@ -395,15 +397,22 @@ class RuntimeAppServer {
     workspaceNormalizer: WorkspaceNormalizer,
     journal: AtomicThreadCreationJournal,
     approval: ApprovalRouter,
+    questions: DiscordQuestionRouter,
+    resolveQuestionSource: RuntimeAppServer["resolveQuestionSource"],
+    approvalCards: RuntimeAppServer["approvalCards"],
+    codexPath?: string,
     guardian?: Pick<GuardianOverrideRouter, "handleReview">,
   ) {
+    this.process = new CodexAppServerProcess(codexPath === undefined ? {} : { codexPath });
     this.workspaceNormalizer = workspaceNormalizer;
     this.journal = journal;
     this.approval = approval;
     this.guardian = guardian;
+    this.questions = questions;
+    this.resolveQuestionSource = resolveQuestionSource;
+    this.approvalCards = approvalCards;
   }
 
-  // Official owner override of one Auto Review denial, on the live App Server.
   async approveGuardianDenied(threadId: string, event: Record<string, unknown>): Promise<void> {
     const client = this.client;
     if (client === undefined) throw new BridgeError("CONFLICT", "Codex App Server is not running.");
@@ -414,11 +423,11 @@ class RuntimeAppServer {
     const client = await this.process.start();
     try {
       await client.initialize("0.1.0");
-      this.bindApprovals(client);
+      this.bindServerRequests(client);
       this.client = client;
       const guardian = this.guardian;
       if (guardian !== undefined) {
-        this.approvalUnsubscribe.push(
+        this.requestUnsubscribe.push(
           client.onNotification("item/autoApprovalReview/completed", (review) =>
             guardian.handleReview(review),
           ),
@@ -442,20 +451,38 @@ class RuntimeAppServer {
     this.runtimeSession?.dispose?.();
     this.runtimeSession = undefined;
     this.client = undefined;
-    for (const unsubscribe of this.approvalUnsubscribe.splice(0)) unsubscribe();
+    this.questions.cancelAll();
+    this.approval.cancelAll();
+    this.approvalCards.clear();
+    for (const unsubscribe of this.requestUnsubscribe.splice(0)) unsubscribe();
     await this.process.stop();
   }
 
-  private bindApprovals(client: AppServerClient): void {
+  private bindServerRequests(client: AppServerClient): void {
+    this.requestUnsubscribe.push(
+      client.handleRequest("item/tool/requestUserInput", async (params, { id, signal }) => {
+        const origin = await this.resolveQuestionSource(params.threadId, params.turnId);
+        return this.questions.requestUserInput(id, params, signal.aborted ? undefined : origin);
+      }),
+      client.handleRequest("mcpServer/elicitation/request", async (params, { id, signal }) => {
+        const origin = await this.resolveQuestionSource(params.threadId, params.turnId);
+        return this.questions.requestElicitation(id, params, signal.aborted ? undefined : origin);
+      }),
+      client.onNotification("serverRequest/resolved", ({ threadId, requestId }) => {
+        this.questions.resolve(threadId, requestId);
+        this.approval.resolve(threadId, requestId);
+        this.approvalCards.resolve(threadId, requestId);
+      }),
+    );
     for (const method of APPROVAL_METHODS) {
-      this.approvalUnsubscribe.push(
+      this.requestUnsubscribe.push(
         client.handleApprovalRequest(method, async (params, context) => {
           const response = await this.approval.register({
             id: context.id,
             method,
             params: params as ServerRequestParams<typeof method>,
           });
-          return acceptedApproval(response);
+          return approvalActionForResponse(response);
         }),
       );
     }
@@ -583,10 +610,13 @@ export async function createProductionAgentComponent(
     reportError,
   );
   const approverIds = guardianConfig?.approverIds;
+  const approvalChannelId =
+    context.workspace.approvalChannelId ?? guardianConfig?.approvalChannelId;
   const approval = new ApprovalRouter({
     ownerId: context.bot.ownerUserId,
     ...(approverIds === undefined ? {} : { approverIds }),
     discord: { sendApproval: (notice) => adapter.sendApproval(notice) },
+    ...(approvalChannelId === undefined ? {} : { timeoutMs: 5 * 60_000 }),
   });
   let runtimeAppServer: RuntimeAppServer | undefined;
   let runtimeRef: AgentRuntime | undefined;
@@ -629,6 +659,22 @@ export async function createProductionAgentComponent(
             },
           },
         });
+  const questions = new DiscordQuestionRouter({
+    ownerId: context.bot.ownerUserId,
+    sendQuestion: (source, content) =>
+      transport.sendMessage(source.channelId, {
+        content,
+        replyToMessageId: source.messageId,
+      }),
+  });
+  const resolveQuestionSource = async (threadId: string, turnId?: string | null) => {
+    const record = bindingRecord(await registry.read(), context.binding.id);
+    if (record.binding.threadId !== threadId || turnId == null) return undefined;
+    const matching = (await progressJournal.listActive()).filter(
+      (observation) => observation.state === "running" && observation.turnId === turnId,
+    );
+    return matching.length === 1 ? matching[0]?.source : undefined;
+  };
   const runtimeAppServerOptions: RuntimeAppServerOptions = {
     workspaceNormalizer,
     journal,
@@ -637,7 +683,23 @@ export async function createProductionAgentComponent(
   };
   const customAppServer = options.createAppServer?.(runtimeAppServerOptions);
   if (customAppServer === undefined)
-    runtimeAppServer = new RuntimeAppServer(workspaceNormalizer, journal, approval, guardian);
+    runtimeAppServer = new RuntimeAppServer(
+      workspaceNormalizer,
+      journal,
+      approval,
+      questions,
+      resolveQuestionSource,
+      {
+        resolve: (threadId, requestId) => {
+          void adapter.resolveApproval(threadId, requestId).catch(reportError);
+        },
+        clear: () => {
+          void adapter.clearApprovalCards().catch(reportError);
+        },
+      },
+      context.workspace.codexPath,
+      guardian,
+    );
   const appServer = customAppServer ?? (runtimeAppServer as RuntimeAppServer);
   const deliveryLedger = new DeliveryLedger(
     join(context.paths.instanceDirectory(context.binding.id), "delivery-ledger.json"),
@@ -697,18 +759,31 @@ export async function createProductionAgentComponent(
       guardian === undefined
         ? approval
         : {
-            handleInteraction: (interaction) =>
-              guardian.handleInteraction(interaction) || approval.handleInteraction(interaction),
+            handleInteraction: (interaction) => {
+              if (
+                interaction.action !== "allow-future" &&
+                guardian.handleInteraction({ ...interaction, action: interaction.action })
+              )
+                return interaction.action === "deny" ? "decline" : "accept";
+              return approval.handleInteraction(interaction);
+            },
           },
+    questions,
+    ...(approvalChannelId === undefined ? {} : { approvalChannelId }),
+    ...(context.workspace.approvalInSourceChannel
+      ? {
+          resolveApprovalSource: async ({ turnId }) => {
+            const active = await progressJournal.listActive();
+            return active.find((record) => record.turnId === turnId)?.source;
+          },
+        }
+      : {}),
     observation: progress,
     attachmentStore,
     onError: reportError,
     onIngress: createIngressLog(
       join(context.paths.instanceDirectory(context.binding.id), "ingress.jsonl"),
     ),
-    ...(guardianConfig?.approvalChannelId === undefined
-      ? {}
-      : { approvalChannelId: guardianConfig.approvalChannelId }),
     ...(approverIds === undefined ? {} : { approverIds }),
   });
 
@@ -746,6 +821,7 @@ export async function createProductionAgentComponent(
       const injectClosing = injectServer?.close().catch(reportError);
       approval.cancelAll();
       guardian?.cancelAll();
+      questions.cancelAll();
       adapter.quiesce();
       let primary: unknown;
       try {

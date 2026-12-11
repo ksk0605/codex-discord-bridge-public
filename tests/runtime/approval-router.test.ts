@@ -53,6 +53,37 @@ describe("ApprovalRouter", () => {
     void pending;
   });
 
+  it("displays the offered persistent rule and sends it only for the owner's persistent click", async () => {
+    const fake = port();
+    const router = new ApprovalRouter({ ownerId: "owner-1", discord: fake.port });
+    const prefix = ["cp", "/tmp/source", "/tmp/destination"];
+    const decision = { acceptWithExecpolicyAmendment: { execpolicy_amendment: prefix } };
+    const pending = router.register({
+      id: "persistent-approval",
+      method: "item/commandExecution/requestApproval",
+      params: {
+        ...commandParams,
+        proposedExecpolicyAmendment: prefix,
+        availableDecisions: ["accept", decision, "cancel"],
+      },
+    });
+    await vi.waitFor(() => expect(fake.send).toHaveBeenCalledOnce());
+    expect(fake.notices[0]?.execpolicyAmendment).toEqual(prefix);
+    const click = {
+      requestId: "persistent-approval",
+      messageId: "message-1",
+      userId: "owner-1",
+      action: "allow-future",
+    } as const;
+    expect(router.handleInteraction({ ...click, userId: "other" })).toBe(false);
+    expect(router.handleInteraction(click)).toBe("acceptWithExecpolicyAmendment");
+    await expect(pending).resolves.toEqual({
+      id: "persistent-approval",
+      result: { decision },
+    });
+    expect(router.handleInteraction(click)).toBe(false);
+  });
+
   it("renders legacy argv deterministically without shell interpretation", async () => {
     const fake = port();
     const router = new ApprovalRouter({ ownerId: "owner-1", discord: fake.port });
@@ -115,7 +146,7 @@ describe("ApprovalRouter", () => {
     expect(router.pendingCount()).toBe(1);
 
     expect(router.handleInteraction({ ...bad, userId: "owner-1", messageId: "message-1" })).toBe(
-      true,
+      "accept",
     );
     await expect(settle(pending)).resolves.toEqual({ id: "req-1", result: { decision: "accept" } });
     expect(router.handleInteraction({ ...bad, userId: "owner-1", messageId: "message-1" })).toBe(
@@ -159,6 +190,50 @@ describe("ApprovalRouter", () => {
       action: expected.decision === "approved" || expected.decision === "accept" ? "allow" : "deny",
     });
     await expect(pending).resolves.toEqual({ id: "id", result: expected });
+  });
+
+  it("releases an unanswered request when Codex resolves its exact thread and ID", async () => {
+    const fake = port();
+    const router = new ApprovalRouter({ ownerId: "owner-1", discord: fake.port });
+    const pending = router.register({
+      id: "req-1",
+      method: "item/commandExecution/requestApproval",
+      params: commandParams,
+    });
+    await vi.waitFor(() => expect(fake.send).toHaveBeenCalledOnce());
+    router.resolve("another thread", "req-1");
+    expect(router.pendingCount()).toBe(1);
+    router.resolve(commandParams.threadId, "req-1");
+    expect(router.pendingCount()).toBe(0);
+    await expect(pending).resolves.toEqual({ id: "req-1", result: { decision: "decline" } });
+  });
+
+  it("does not attach a late card receipt to a newer request using the same ID", async () => {
+    const fake = port();
+    let finishFirst!: (messageId: string) => void;
+    const firstReceipt = new Promise<string>((resolve) => {
+      finishFirst = resolve;
+    });
+    fake.send.mockReturnValueOnce(firstReceipt).mockResolvedValueOnce("new-card");
+    const router = new ApprovalRouter({ ownerId: "owner-1", discord: fake.port });
+    const request = {
+      id: "reused",
+      method: "item/commandExecution/requestApproval",
+      params: commandParams,
+    } as const;
+    const first = router.register(request);
+    await vi.waitFor(() => expect(fake.send).toHaveBeenCalledTimes(1));
+    router.resolve(commandParams.threadId, request.id);
+    await first;
+    const second = router.register(request);
+    await vi.waitFor(() => expect(fake.send).toHaveBeenCalledTimes(2));
+    finishFirst("old-card");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const click = { requestId: request.id, userId: "owner-1", action: "allow" } as const;
+    expect(router.handleInteraction({ ...click, messageId: "old-card" })).toBe(false);
+    expect(router.handleInteraction({ ...click, messageId: "new-card" })).toBe("accept");
+    await expect(second).resolves.toEqual({ id: request.id, result: { decision: "accept" } });
   });
 
   it("expires and denies an unanswered request", async () => {
@@ -239,7 +314,7 @@ describe("ApprovalRouter", () => {
         userId: "owner-1",
         action: "allow",
       }),
-    ).toBe(true);
+    ).toBe("accept");
     await expect(pending).resolves.toEqual({
       id: "p-supported",
       result: { permissions: { network: { enabled: true } }, scope: "turn" },

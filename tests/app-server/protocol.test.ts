@@ -246,8 +246,6 @@ describe("App Server protocol", () => {
 
     for (const privilege of [
       { additionalPermissions: { network: { enabled: true } } },
-      { networkApprovalContext: { host: "api.openai.com", protocol: "https" as const } },
-      { proposedExecpolicyAmendment: [] },
       { proposedNetworkPolicyAmendments: [] },
     ]) {
       expect(commandApprovalResponse(3, { ...parsed, ...privilege }, "accept")).toEqual({
@@ -265,6 +263,36 @@ describe("App Server protocol", () => {
     expect(
       commandApprovalResponse(5, { ...parsed, futurePrivilege: true } as never, "accept"),
     ).toEqual({ id: 5, result: { decision: "decline" } });
+  });
+
+  it("accepts an offered network approval once without granting a lasting policy amendment", () => {
+    const parsed = serverRequestSchemas["item/commandExecution/requestApproval"].params.parse({
+      ...commandApproval,
+      networkApprovalContext: { host: "api.example.invalid", protocol: "https" },
+      proposedNetworkPolicyAmendments: [{ action: "allow", host: "api.example.invalid" }],
+      availableDecisions: [
+        "accept",
+        {
+          applyNetworkPolicyAmendment: {
+            network_policy_amendment: { action: "allow", host: "api.example.invalid" },
+          },
+        },
+      ],
+    });
+    expect(commandApprovalResponse(20, parsed, "accept")).toEqual({
+      id: 20,
+      result: { decision: "accept" },
+    });
+    expect(commandApprovalResponse(21, parsed, "acceptWithExecpolicyAmendment")).toEqual({
+      id: 21,
+      result: { decision: "decline" },
+    });
+    expect(
+      commandApprovalResponse(22, { ...parsed, availableDecisions: ["decline"] }, "accept"),
+    ).toEqual({
+      id: 22,
+      result: { decision: "decline" },
+    });
   });
 
   it("rejects unknown permission structures instead of passing them through", () => {

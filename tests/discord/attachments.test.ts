@@ -359,6 +359,7 @@ describe("DiscordAttachmentStore", () => {
       batch([attachment({ filename: "photo.webp", contentType: "image/webp" })]),
     );
 
+    if (!saved) throw new Error("Missing saved attachment");
     expect(saved.size).toBe(11);
     expect(await readFile(saved.localPath, "utf8")).toBe("image bytes");
   });

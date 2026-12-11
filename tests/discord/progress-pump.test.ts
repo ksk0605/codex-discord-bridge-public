@@ -93,6 +93,23 @@ describe("DiscordProgressPump", () => {
     expect(target.value.createStatus).toHaveBeenCalledOnce();
   });
 
+  it("waits for real progress before posting when there is no initial text", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const target = destination();
+    const pump = new DiscordProgressPump(target.value, { scheduler: scheduler() });
+
+    await pump.start();
+    await pump.heartbeat(0);
+    expect(target.calls).toEqual([]);
+
+    await pump.push(event("Queued", "state"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await pump.terminal({ text: "Completed", type: "terminal" });
+    expect(target.calls[0]).toEqual({ kind: "create", content: "Current: Queued" });
+    expect(target.calls).toContainEqual({ kind: "edit", content: "Terminal: Completed" });
+  });
+
   it("coalesces adjacent commentary fragments within one timer batch", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);

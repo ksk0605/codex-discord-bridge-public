@@ -74,6 +74,7 @@ export interface NormalizedWorkspace {
   readonly runtimeWorkspaceRoots: readonly string[];
   readonly instanceInbox: string;
   readonly approvalPolicy: NormalizedApprovalPolicy;
+  readonly approvalsReviewer?: WorkspaceProfile["approvalsReviewer"];
   readonly permissions?: string;
   readonly sandbox?: NormalizedSandbox;
   readonly model?: string;
@@ -430,6 +431,9 @@ export class WorkspaceNormalizer {
       runtimeWorkspaceRoots: freezeStrings(runtimeRoots),
       instanceInbox,
       approvalPolicy: profile.approvalPolicy,
+      ...(profile.approvalsReviewer === undefined
+        ? {}
+        : { approvalsReviewer: profile.approvalsReviewer }),
       ...(profile.permissions === undefined ? {} : { permissions: profile.permissions }),
       ...(profile.sandbox === undefined ? {} : { sandbox: profile.sandbox }),
       ...(profile.model === undefined ? {} : { model: profile.model }),

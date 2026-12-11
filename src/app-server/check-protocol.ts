@@ -32,6 +32,7 @@ interface NotificationContract {
   contract: string;
   params: JsonObject;
   mutations: readonly Mutation[];
+  acceptedParams?: readonly JsonObject[];
 }
 
 export interface ProtocolCompatibilityResult {
@@ -64,6 +65,7 @@ const THREAD = {
   id: "thread-1",
   modelProvider: "openai",
   preview: "",
+  projectId: null,
   sessionId: "session-1",
   source: "appServer",
   status: { type: "idle" },
@@ -73,6 +75,7 @@ const THREAD = {
 
 const TURN_IN_PROGRESS = { id: "turn-1", items: [], status: "inProgress" };
 const TURN_COMPLETED = { id: "turn-1", items: [], status: "completed" };
+const TURN_STEER_RESULT = { turnId: "turn-1" };
 const THREAD_ITEM = { id: "item-1", text: "hello", type: "agentMessage" };
 const COMMAND_EXECUTION_ITEM = {
   command: "npm test",
@@ -635,6 +638,32 @@ const CLIENT_REQUESTS: readonly RequestContract[] = [
     acceptedParams: [{ input: TURN_INPUT, threadId: "thread-1" }],
   },
   {
+    method: "turn/steer",
+    schemaPath: "v2/TurnSteerParams.json",
+    contract: "turn/steer parameters",
+    params: {
+      clientUserMessageId: "100",
+      expectedTurnId: "turn-1",
+      input: [{ text: "Correct the next step", text_elements: [], type: "text" }],
+      threadId: "thread-1",
+    },
+    requiredParams: ["expectedTurnId", "input", "threadId"],
+    wrongParams: { clientUserMessageId: 1, expectedTurnId: 1, input: {}, threadId: 1 },
+    extraMutations: [
+      ...fieldMutations(["text", "type"], { text: 1, text_elements: {}, type: "unknown" }, [
+        "input",
+        0,
+      ]),
+    ],
+    acceptedParams: [
+      {
+        expectedTurnId: "turn-1",
+        input: [{ text: "Correct the next step", text_elements: [], type: "text" }],
+        threadId: "thread-1",
+      },
+    ],
+  },
+  {
     method: "turn/interrupt",
     schemaPath: "v2/TurnInterruptParams.json",
     contract: "turn/interrupt parameters",
@@ -909,6 +938,96 @@ const SERVER_REQUESTS: readonly RequestContract[] = [
         threadId: "thread-1",
         tool: "lookup",
         turnId: "turn-1",
+      },
+    ],
+  },
+  {
+    method: "item/tool/requestUserInput",
+    schemaPath: "ToolRequestUserInputParams.json",
+    contract: "user input request",
+    params: {
+      autoResolutionMs: null,
+      isBlocking: true,
+      itemId: "item-1",
+      questions: [
+        {
+          header: "Environment",
+          id: "environment",
+          isOther: false,
+          isSecret: false,
+          options: [{ description: "Use the test environment", label: "Test" }],
+          question: "Which environment?",
+        },
+      ],
+      threadId: "thread-1",
+      turnId: "turn-1",
+    },
+    requiredParams: ["isBlocking", "itemId", "questions", "threadId", "turnId"],
+    wrongParams: {
+      autoResolutionMs: "1000",
+      isBlocking: "true",
+      itemId: 1,
+      questions: {},
+      threadId: 1,
+      turnId: 1,
+    },
+    extraMutations: [
+      ...fieldMutations(
+        ["header", "id", "question"],
+        { header: 1, id: 1, isOther: "yes", isSecret: "no", options: {}, question: 1 },
+        ["questions", 0],
+      ),
+      ...fieldMutations(["description", "label"], { description: 1, label: 1 }, [
+        "questions",
+        0,
+        "options",
+        0,
+      ]),
+    ],
+    acceptedParams: [
+      {
+        isBlocking: false,
+        itemId: "item-1",
+        questions: [{ header: "Question", id: "question", options: null, question: "Continue?" }],
+        threadId: "thread-1",
+        turnId: "turn-1",
+      },
+    ],
+  },
+  {
+    method: "mcpServer/elicitation/request",
+    schemaPath: "McpServerElicitationRequestParams.json",
+    contract: "MCP elicitation request",
+    params: {
+      message: "Confirm the target environment",
+      mode: "form",
+      requestedSchema: { type: "object", properties: { environment: { type: "string" } } },
+      serverName: "example",
+      threadId: "thread-1",
+      turnId: "turn-1",
+    },
+    requiredParams: ["message", "mode", "requestedSchema", "serverName", "threadId"],
+    wrongParams: {
+      message: 1,
+      mode: "unknown",
+      requestedSchema: [],
+      serverName: 1,
+      threadId: 1,
+      turnId: 1,
+    },
+    extraMutations: [
+      removed("requestedSchema", "properties"),
+      replaced([], "requestedSchema", "properties"),
+      replaced("string", "requestedSchema", "type"),
+    ],
+    acceptedParams: [
+      {
+        message: "External approval",
+        mode: "url",
+        elicitationId: "elicitation-1",
+        url: "https://example.invalid/approve",
+        serverName: "example",
+        threadId: "thread-1",
       },
     ],
   },
@@ -1278,6 +1397,17 @@ const NOTIFICATIONS: readonly NotificationContract[] = [
     }),
   },
   {
+    method: "serverRequest/resolved",
+    schemaPath: "v2/ServerRequestResolvedNotification.json",
+    contract: "server request resolved notification",
+    params: { requestId: 0, threadId: "thread-1" },
+    mutations: [
+      ...fieldMutations(["requestId", "threadId"], { requestId: false, threadId: 1 }),
+      replaced(1.5, "requestId"),
+    ],
+    acceptedParams: [{ requestId: "request-1", threadId: "thread-1" }],
+  },
+  {
     method: "warning",
     schemaPath: "v2/WarningNotification.json",
     contract: "warning notification",
@@ -1317,6 +1447,7 @@ export const CANONICAL_INBOUND_WIRE_WITNESSES = Object.freeze({
     "thread/read": THREAD_READ_RESULT,
     "thread/inject_items": {},
     "turn/start": TURN_START_RESULT,
+    "turn/steer": TURN_STEER_RESULT,
     "turn/interrupt": {},
   }),
   responseEnvelopes: Object.freeze({ error: ERROR_ENVELOPE, success: SUCCESS_ENVELOPE }),
@@ -1480,6 +1611,18 @@ async function checkRequestContracts(bundleDirectory: string): Promise<void> {
     "turn/start response",
   );
 
+  const steer = await readValidator(
+    bundleDirectory,
+    "v2/TurnSteerResponse.json",
+    "turn/steer response",
+  );
+  verifyWitness(
+    steer,
+    TURN_STEER_RESULT,
+    fieldMutations(["turnId"], { turnId: 1 }),
+    "turn/steer response",
+  );
+
   const interrupt = await readValidator(
     bundleDirectory,
     "v2/TurnInterruptResponse.json",
@@ -1537,6 +1680,14 @@ async function checkNotificationContracts(bundleDirectory: string): Promise<void
       notification.contract,
     );
     verifyWitness(params, notification.params, notification.mutations, notification.contract);
+    for (const acceptedParams of notification.acceptedParams ?? []) {
+      assertAccepts(params, acceptedParams, notification.contract);
+      assertAccepts(
+        serverNotifications,
+        { ...envelope, params: acceptedParams },
+        `server notification ${notification.method}`,
+      );
+    }
   }
 }
 
@@ -1577,6 +1728,41 @@ async function checkServerRequestContracts(bundleDirectory: string): Promise<voi
       assertAccepts(params, acceptedParams, contract.contract);
     }
   }
+}
+
+async function checkInteractiveResponses(bundleDirectory: string): Promise<void> {
+  const userInput = await readValidator(
+    bundleDirectory,
+    "ToolRequestUserInputResponse.json",
+    "user input response",
+  );
+  verifyWitness(
+    userInput,
+    { answers: { environment: { answers: ["Test"] } } },
+    [
+      removed("answers"),
+      replaced([], "answers"),
+      removed("answers", "environment", "answers"),
+      replaced({}, "answers", "environment", "answers"),
+      replaced(1, "answers", "environment", "answers", 0),
+    ],
+    "user input response",
+  );
+  assertAccepts(userInput, { answers: {} }, "user input response");
+
+  const elicitation = await readValidator(
+    bundleDirectory,
+    "McpServerElicitationRequestResponse.json",
+    "MCP elicitation response",
+  );
+  verifyWitness(
+    elicitation,
+    { action: "accept", content: { environment: "Test" } },
+    [removed("action"), replaced("approve", "action")],
+    "MCP elicitation response",
+  );
+  assertAccepts(elicitation, { action: "decline", content: null }, "MCP elicitation response");
+  assertAccepts(elicitation, { action: "cancel", content: null }, "MCP elicitation response");
 }
 
 async function checkApprovalAndToolResponses(bundleDirectory: string): Promise<void> {
@@ -1735,6 +1921,7 @@ export async function checkProtocolSchemaBundle(
   await checkNotificationContracts(bundleDirectory);
   await checkServerRequestContracts(bundleDirectory);
   await checkApprovalAndToolResponses(bundleDirectory);
+  await checkInteractiveResponses(bundleDirectory);
   return { compatible: true };
 }
 

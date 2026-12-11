@@ -5,10 +5,12 @@ import { describe, expect, it, vi } from "vitest";
 import {
   type DiscordCommandEvent,
   DiscordGatewayAdapter,
+  type DiscordGatewayAdapterOptions,
   type DiscordGatewayTransport,
   type DiscordIngressDiagnostic,
   DiscordJsGatewayTransport,
   type DiscordMessageEvent,
+  type DiscordMessagePayload,
   type DiscordObservationIngress,
 } from "../../src/discord/adapter.js";
 import type {
@@ -170,17 +172,16 @@ class FakeTransport implements DiscordGatewayTransport {
   messageHandler: ((event: DiscordMessageEvent) => Promise<void>) | undefined;
   commandHandler: Parameters<DiscordGatewayTransport["onCommand"]>[0] | undefined;
   buttonHandler: Parameters<DiscordGatewayTransport["onButton"]>[0] | undefined;
-  readonly sent: Array<{
-    channelId: string;
-    content: string;
-    replyToMessageId?: string;
-  }> = [];
+  readonly sent: Array<DiscordMessagePayload & { channelId: string }> = [];
   readonly direct: Array<{
     userId: string;
     content: string;
     buttons?: readonly { customId: string }[];
   }> = [];
   readonly typing: string[] = [];
+  readonly clearApprovalControls = vi.fn(
+    async (_channelId: string, _messageId: string) => undefined,
+  );
   readonly files: Array<{
     channelId: string;
     file: AuthorizedOutboundFile;
@@ -226,10 +227,7 @@ class FakeTransport implements DiscordGatewayTransport {
     this.typing.push(channelId);
   }
 
-  async sendMessage(
-    channelId: string,
-    payload: { content: string; replyToMessageId?: string },
-  ): Promise<{ id: string }> {
+  async sendMessage(channelId: string, payload: DiscordMessagePayload): Promise<{ id: string }> {
     this.sent.push({ channelId, ...payload });
     return { id: String(900000000000000000n + BigInt(this.sent.length)) };
   }
@@ -309,7 +307,10 @@ function fixture(
   initial = document(),
   attachmentStoreOverride?: Partial<DiscordAttachmentStorePort>,
   observationOverride?: Partial<DiscordObservationIngress>,
-  adapterOptions: { approvalChannelId?: string; approverIds?: readonly string[] } = {},
+  approvalDelivery?: Pick<
+    DiscordGatewayAdapterOptions,
+    "approvalChannelId" | "approverIds" | "resolveApprovalSource" | "questions"
+  >,
 ) {
   let current = initial;
   const transport = new FakeTransport();
@@ -321,6 +322,8 @@ function fixture(
       turns.push(input);
     }),
     interrupt: vi.fn(async () => undefined),
+    getSteerTarget: vi.fn((): { threadId: string; turnId: string } | undefined => undefined),
+    steer: vi.fn(async () => ({ turnId: "turn-1" })),
     newSession: vi.fn(async () => ({ threadId: "60000000-0000-4000-8000-000000000001" })),
     modelStatus: vi.fn(() => modelStatus()),
     listModels: vi.fn(() => modelSummaries()),
@@ -343,7 +346,13 @@ function fixture(
     stop: vi.fn(async () => ({ state: "stopped" })),
     restart: vi.fn(async () => ({ state: "restarting" })),
   };
-  const approval = { handleInteraction: vi.fn((_input: ApprovalInteraction) => true) };
+  const approval = {
+    handleInteraction: vi.fn(
+      (
+        _input: ApprovalInteraction,
+      ): "accept" | "decline" | "acceptWithExecpolicyAmendment" | false => "accept",
+    ),
+  };
   const attachmentStore = {
     initialize: vi.fn(async () => undefined),
     persist: vi.fn(async (_input: DiscordAttachmentBatchInput) => []),
@@ -374,10 +383,10 @@ function fixture(
     runtime,
     manager,
     approval,
+    ...approvalDelivery,
     attachmentStore,
     observation,
     createPairingCode: () => "PAIR-ONE",
-    ...adapterOptions,
     now: () => Date.parse("2026-07-28T01:00:00.000Z"),
     timers: {
       setInterval: (callback) => {
@@ -1278,6 +1287,353 @@ describe("DiscordGatewayAdapter", () => {
     expect(invalid.responses.join(" ")).not.toContain("Unsupported secret effort value");
   });
 
+  it("routes approval to its configured channel and accepts only the configured owner's exact card", async () => {
+    const context = fixture(
+      document(policy(), bot({ ownerConfirmedAt: undefined })),
+      undefined,
+      undefined,
+      { approvalChannelId: CATEGORY },
+    );
+    const messageId = await context.adapter.sendApproval({
+      ownerId: OWNER,
+      requestId: 15,
+      method: "item/commandExecution/requestApproval",
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "item",
+      command: "npm test",
+      actions: ["allow", "deny"],
+    });
+    expect(context.transport.direct).toHaveLength(0);
+    const sent = context.transport.sent[0];
+    expect(sent?.channelId).toBe(CATEGORY);
+    const customId = sent?.buttons?.[0]?.customId;
+    if (!customId) throw new Error("Missing approval button");
+    const respond = vi.fn(async () => undefined);
+    const click = {
+      customId,
+      messageId,
+      channelId: CATEGORY,
+      guildId: GUILD,
+      location: "guild" as const,
+      userId: OWNER,
+      respond,
+    };
+
+    await context.adapter.handleButton({ ...click, userId: USER });
+    await context.adapter.handleButton({ ...click, channelId: CHANNEL });
+    await context.adapter.handleButton({ ...click, messageId: MESSAGE });
+    expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+    expect(context.registry.confirmOwner).not.toHaveBeenCalled();
+
+    await context.adapter.handleButton(click);
+    expect(context.approval.handleInteraction).toHaveBeenCalledExactlyOnceWith({
+      requestId: 15,
+      messageId,
+      userId: OWNER,
+      action: "allow",
+    });
+    expect(context.registry.confirmOwner).toHaveBeenCalledExactlyOnceWith("bot-one", OWNER);
+  });
+
+  it("preserves shared-channel owner notices and DM fallback for current approval cards", async () => {
+    const context = fixture(document(), undefined, undefined, { approvalChannelId: CATEGORY });
+    const notice = {
+      ownerId: OWNER,
+      requestId: 42,
+      method: "item/commandExecution/requestApproval",
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "item",
+      command: "npm test",
+      actions: ["allow", "deny"],
+    } as const;
+    await context.adapter.sendApproval(notice);
+    expect(context.transport.sent[0]?.content).toContain(`**bot-one**`);
+    expect(context.transport.sent[0]?.mentionUserIds).toEqual([OWNER]);
+    context.transport.sendMessage = vi.fn(async () => {
+      throw new Error("channel unavailable");
+    });
+    await expect(context.adapter.sendApproval({ ...notice, requestId: 43 })).resolves.toBeTruthy();
+    const sent = context.transport.direct.at(-1);
+    const customId = sent?.buttons?.[0]?.customId;
+    if (!customId) throw new Error("Missing fallback approval card");
+    expect(context.transport.direct).toHaveLength(1);
+    expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+  });
+
+  it("steers only the turn that was active before Discord acknowledgement", async () => {
+    const context = fixture();
+    const captured = { threadId: "thread", turnId: "turn-1" };
+    context.runtime.getSteerTarget.mockReturnValue(captured);
+    const { responses } = await runCommand(context, "steer", {
+      text: "Only check the backend",
+      acknowledge: async () => {
+        context.runtime.getSteerTarget.mockReturnValue({ threadId: "thread", turnId: "turn-2" });
+      },
+    });
+    expect(context.runtime.steer).toHaveBeenCalledExactlyOnceWith(
+      { channelId: DM, authorId: OWNER },
+      "Only check the backend",
+      captured,
+    );
+    expect(context.runtime.enqueue).not.toHaveBeenCalled();
+    expect(responses).toEqual(["정정을 진행 중인 작업에 전달했습니다."]);
+  });
+
+  it("keeps an unaccepted steering command out of the queue", async () => {
+    const context = fixture();
+    const idle = await runCommand(context, "steer", { text: "Use the new scope" });
+    expect(idle.responses[0]).toContain("진행 중인 작업");
+    expect(context.runtime.steer).not.toHaveBeenCalled();
+    context.runtime.getSteerTarget.mockReturnValue({ threadId: "thread", turnId: "turn-1" });
+    context.runtime.steer.mockRejectedValueOnce(new BridgeError("CONFLICT", "The turn ended"));
+    const raced = await runCommand(context, "steer", { text: "Use the new scope" });
+    expect(raced.responses[0]).toContain("정정을 전달하지 못했습니다");
+    expect(context.runtime.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("answers only explicit replies to a question card instead of enqueuing them", async () => {
+    const handleReply = vi.fn((): string | undefined => "응답을 전달했습니다.");
+    const context = fixture(document(), undefined, undefined, { questions: { handleReply } });
+
+    await context.adapter.handleMessage(
+      message({ authorId: OWNER, id: MESSAGE, replyToMessageId: THREAD, content: "1" }),
+    );
+    expect(handleReply).toHaveBeenCalledWith({
+      channelId: DM,
+      replyToMessageId: THREAD,
+      authorId: OWNER,
+      currentOwnerId: OWNER,
+      content: "1",
+    });
+    expect(context.runtime.enqueue).not.toHaveBeenCalled();
+    expect(context.transport.sent[0]).toMatchObject({
+      content: "응답을 전달했습니다.",
+      replyToMessageId: MESSAGE,
+    });
+
+    await context.adapter.handleMessage(
+      message({ authorId: OWNER, id: THREAD, content: "another request" }),
+    );
+    expect(context.runtime.enqueue).toHaveBeenCalledOnce();
+  });
+
+  it("removes controls when Codex resolves the matching approval", async () => {
+    const context = fixture(document(), undefined, undefined, { approvalChannelId: CATEGORY });
+    const notice = {
+      ownerId: OWNER,
+      requestId: 15,
+      method: "item/commandExecution/requestApproval",
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "item",
+      actions: ["allow", "deny"],
+    } as const;
+    const messageId = await context.adapter.sendApproval(notice);
+    await context.adapter.resolveApproval("a different thread", 15);
+    expect(context.transport.clearApprovalControls).not.toHaveBeenCalled();
+
+    await context.adapter.resolveApproval("thread", 15);
+    expect(context.transport.clearApprovalControls).toHaveBeenCalledExactlyOnceWith(
+      CATEGORY,
+      messageId,
+    );
+    const customId = context.transport.sent[0]?.buttons?.[0]?.customId;
+    if (!customId) throw new Error("Missing approval button");
+    await context.adapter.handleButton({
+      customId,
+      messageId,
+      channelId: CATEGORY,
+      guildId: GUILD,
+      location: "guild",
+      userId: OWNER,
+      respond: vi.fn(async () => undefined),
+    });
+    expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+  });
+
+  it("clears approval controls even when Codex resolves before Discord acknowledges delivery", async () => {
+    const context = fixture(document(), undefined, undefined, { approvalChannelId: CATEGORY });
+    const deferredSend = deferred<{ id: string }>();
+    const sendMessage = vi
+      .spyOn(context.transport, "sendMessage")
+      .mockReturnValueOnce(deferredSend.promise);
+    const delivered = context.adapter.sendApproval({
+      ownerId: OWNER,
+      requestId: "slow-delivery",
+      method: "item/commandExecution/requestApproval",
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "item",
+      actions: ["allow", "deny"],
+    });
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledOnce());
+    await context.adapter.resolveApproval("thread", "slow-delivery");
+    deferredSend.resolve({ id: MESSAGE });
+    await expect(delivered).resolves.toBe(MESSAGE);
+    expect(context.transport.clearApprovalControls).toHaveBeenCalledExactlyOnceWith(
+      CATEGORY,
+      MESSAGE,
+    );
+  });
+
+  it("replies to the original request in its Discord thread", async () => {
+    const resolveApprovalSource = vi.fn(async () => ({ channelId: THREAD, messageId: MESSAGE }));
+    const context = fixture(document(), undefined, undefined, {
+      approvalChannelId: CATEGORY,
+      resolveApprovalSource,
+    });
+    const notice = {
+      ownerId: OWNER,
+      requestId: 16,
+      method: "item/commandExecution/requestApproval",
+      threadId: "codex-thread",
+      turnId: "codex-turn",
+      itemId: "command",
+      actions: ["allow", "deny"],
+    } as const;
+    const messageId = await context.adapter.sendApproval(notice);
+    expect(resolveApprovalSource).toHaveBeenCalledWith(notice);
+    expect(context.transport.sent[0]).toMatchObject({
+      channelId: THREAD,
+      replyToMessageId: MESSAGE,
+    });
+    const customId = context.transport.sent[0]?.buttons?.[0]?.customId;
+    if (!customId) throw new Error("Missing approval button");
+    const respond = vi.fn(async () => undefined);
+    await context.adapter.handleButton({
+      customId,
+      messageId,
+      channelId: THREAD,
+      parentChannelId: CHANNEL,
+      guildId: GUILD,
+      location: "thread",
+      userId: OWNER,
+      respond,
+    });
+    expect(context.approval.handleInteraction).toHaveBeenCalledExactlyOnceWith({
+      requestId: 16,
+      messageId,
+      userId: OWNER,
+      action: "allow",
+    });
+  });
+
+  it("shows the exact persistent rule and accepts the button only from the owner", async () => {
+    const context = fixture();
+    const command = ["cp", "/tmp/source", "/tmp/destination"];
+    const messageId = await context.adapter.sendApproval({
+      ownerId: OWNER,
+      requestId: 30,
+      method: "item/commandExecution/requestApproval",
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "command",
+      command: command.join(" "),
+      execpolicyAmendment: command,
+      actions: ["allow", "deny"],
+    });
+    expect(context.transport.direct[0]?.content).toContain(JSON.stringify(command));
+    const customId = context.transport.direct[0]?.buttons?.find((button) =>
+      button.customId.endsWith(":allow-future"),
+    )?.customId;
+    if (!customId) throw new Error("Missing persistent approval button");
+    const respond = vi.fn(async () => undefined);
+    const click = {
+      customId,
+      messageId,
+      channelId: DM,
+      location: "dm" as const,
+      userId: OWNER,
+      respond,
+    };
+    await context.adapter.handleButton({ ...click, userId: USER });
+    expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+
+    context.approval.handleInteraction.mockReturnValueOnce("acceptWithExecpolicyAmendment");
+    await context.adapter.handleButton(click);
+    expect(context.approval.handleInteraction).toHaveBeenCalledExactlyOnceWith({
+      requestId: 30,
+      messageId,
+      userId: OWNER,
+      action: "allow-future",
+    });
+    expect(respond).toHaveBeenLastCalledWith("앞으로도 허용할 규칙을 Codex에 전달했습니다.");
+  });
+
+  it("omits the persistent approval option when the exact rule cannot be displayed safely", async () => {
+    const context = fixture();
+    const token = "sk-thisisafakekeyforregressiontesting";
+    const messageId = await context.adapter.sendApproval({
+      ownerId: OWNER,
+      requestId: 31,
+      method: "item/commandExecution/requestApproval",
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "command",
+      command: `test ${token}`,
+      execpolicyAmendment: ["test", token],
+      actions: ["allow", "deny"],
+    });
+    const card = context.transport.direct[0];
+    expect(card?.content).not.toContain(token);
+    expect(card?.buttons).toHaveLength(2);
+    const allow = card?.buttons?.[0]?.customId;
+    if (!allow) throw new Error("Missing one-time approval button");
+    await context.adapter.handleButton({
+      customId: allow.replace(/:allow$/u, ":allow-future"),
+      messageId,
+      channelId: DM,
+      location: "dm",
+      userId: OWNER,
+      respond: vi.fn(async () => undefined),
+    });
+    expect(context.approval.handleInteraction).not.toHaveBeenCalled();
+  });
+
+  it("keeps one-time approval available if escaping would make the rule preview too large", async () => {
+    const context = fixture();
+    await context.adapter.sendApproval({
+      ownerId: OWNER,
+      requestId: 32,
+      method: "item/commandExecution/requestApproval",
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "command",
+      execpolicyAmendment: ["test", String.fromCharCode(96).repeat(380)],
+      actions: ["allow", "deny"],
+    });
+    expect(context.transport.direct[0]?.buttons).toHaveLength(2);
+  });
+
+  it("reports a rejected one-time approval without claiming it was granted", async () => {
+    const context = fixture();
+    const messageId = await context.adapter.sendApproval({
+      ownerId: OWNER,
+      requestId: 17,
+      method: "item/commandExecution/requestApproval",
+      threadId: "thread",
+      turnId: "turn",
+      itemId: "item",
+      command: "npm test",
+      actions: ["allow", "deny"],
+    });
+    const customId = context.transport.direct[0]?.buttons?.[0]?.customId;
+    if (!customId) throw new Error("Missing approval button");
+    context.approval.handleInteraction.mockReturnValueOnce("decline");
+    const respond = vi.fn(async () => undefined);
+    await context.adapter.handleButton({
+      customId,
+      messageId,
+      channelId: DM,
+      location: "dm",
+      userId: OWNER,
+      respond,
+    });
+    expect(respond).toHaveBeenCalledExactlyOnceWith("이 요청은 일회 승인으로 처리되지 않았습니다.");
+  });
+
   it("validates approval buttons against latest owner policy and exact message", async () => {
     const context = fixture();
     const noticeMessage = await context.adapter.sendApproval({
@@ -1332,8 +1688,8 @@ describe("DiscordGatewayAdapter", () => {
     const posted = context.transport.sent.at(-1) as {
       channelId: string;
       content: string;
-      mentionUserIds?: string[];
-      buttons?: { customId: string }[];
+      mentionUserIds?: readonly string[];
+      buttons?: readonly { customId: string }[];
     };
     expect(posted.channelId).toBe(APPROVALS);
     expect(posted.content.startsWith(`<@${OWNER}> `)).toBe(true);
@@ -1389,7 +1745,7 @@ describe("DiscordGatewayAdapter", () => {
       summary: "echo hi",
       expiresInMinutes: 30,
     });
-    const posted = context.transport.sent.at(-1) as { buttons?: { customId: string }[] };
+    const posted = context.transport.sent.at(-1) as { buttons?: readonly { customId: string }[] };
     const customId = posted.buttons?.[0]?.customId.replace(/:allow$/u, "");
     const respond = vi.fn(async () => undefined);
     const click = { customId: `${customId}:allow`, messageId: noticeMessage, respond };

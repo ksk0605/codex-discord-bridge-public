@@ -52,7 +52,7 @@ const InPlaceDestinationSchema = z
   .object({
     channelId: DiscordSnowflakeSchema,
     kind: z.literal("inPlace"),
-    messageId: DiscordSnowflakeSchema,
+    messageId: DiscordSnowflakeSchema.optional(),
   })
   .strict();
 const ProgressDestinationSchema = z.discriminatedUnion("kind", [
@@ -448,13 +448,21 @@ export class AtomicProgressObservationJournal {
       if (record === undefined) {
         throw notFound();
       }
-      if (record.destination !== undefined) {
-        if (JSON.stringify(record.destination) === JSON.stringify(destination)) {
+      const existing = record.destination;
+      const isFirstStatusMessage =
+        existing?.kind === "inPlace" &&
+        existing.messageId === undefined &&
+        destination.kind === "inPlace" &&
+        destination.channelId === existing.channelId &&
+        destination.messageId !== undefined &&
+        !isTerminalState(record.state);
+      if (existing !== undefined && !isFirstStatusMessage) {
+        if (JSON.stringify(existing) === JSON.stringify(destination)) {
           return { document: current, result: undefined };
         }
         throw conflict("Progress destination is already confirmed.");
       }
-      if (record.state !== "creating") {
+      if (existing === undefined && record.state !== "creating") {
         throw conflict("Only a creating observation can confirm a destination.");
       }
       if (
