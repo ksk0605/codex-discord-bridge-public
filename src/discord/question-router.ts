@@ -303,7 +303,7 @@ function formFields(value: unknown): FormField[] | undefined {
   )
     return undefined;
   const fields = objectValue(schema.properties);
-  if (fields === undefined || Object.keys(fields).length === 0 || Object.keys(fields).length > 8) {
+  if (fields === undefined || Object.keys(fields).length > 8) {
     return undefined;
   }
   const required = schema.required ?? [];
@@ -323,6 +323,13 @@ function formFields(value: unknown): FormField[] | undefined {
 }
 
 function formText(intro: string, fields: readonly FormField[]): string {
+  if (fields.length === 0) {
+    return [
+      publicText(intro, 400),
+      "이 요청을 허용하려면 이 메시지에 `승인`, 거부하려면 `거절`이라고 답장해 주세요.",
+      "취소하려면 `취소`라고 답장하세요.",
+    ].join("\n");
+  }
   return [
     publicText(intro, 400),
     "이 메시지에 답장으로 아래 항목의 값을 담은 JSON을 보내 주세요. 취소하려면 `취소`라고 답장하세요.",
@@ -359,6 +366,11 @@ function parseForm(
   fields: readonly FormField[],
   content: string,
 ): McpServerElicitationResult | undefined {
+  if (fields.length === 0) {
+    if (content === "승인") return { action: "accept", content: {} };
+    if (content === "거절") return { action: "decline", content: null };
+    return undefined;
+  }
   const object = parseObject(content);
   if (
     object === undefined ||
@@ -424,6 +436,12 @@ export class DiscordQuestionRouter {
     }
     const fields = formFields(params.requestedSchema);
     if (fields === undefined) return Promise.resolve(CANCELLED_FORM);
+    if (
+      fields.length === 0 &&
+      (SECRET_FIELD.test(params.message) || publicText(params.message, 400) !== params.message)
+    ) {
+      return Promise.resolve(CANCELLED_FORM);
+    }
     return this.ask(
       id,
       params.threadId,

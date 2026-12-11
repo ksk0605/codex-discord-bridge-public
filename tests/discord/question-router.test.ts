@@ -98,6 +98,136 @@ describe("Discord question router", () => {
     });
   });
 
+  it.each(["form", "openai/form", "openaiForm"] as const)(
+    "delivers a zero-field %s approval and waits for the matching owner's explicit answer",
+    async (mode) => {
+      const { router, sendQuestion } = setup();
+      let resolved = false;
+      const response = router.requestElicitation(
+        20,
+        {
+          serverName: "cua_repl",
+          threadId: "thread",
+          mode,
+          message: 'Allow Computer Use to use "Google Chrome"?',
+          requestedSchema: { type: "object", properties: {}, required: [] },
+        },
+        origin,
+      );
+      void response.then(() => {
+        resolved = true;
+      });
+      try {
+        await vi.waitFor(() => expect(sendQuestion).toHaveBeenCalledOnce());
+        expect(sendQuestion).toHaveBeenCalledWith(origin, expect.stringContaining("Google Chrome"));
+        expect(resolved).toBe(false);
+        expect(router.handleReply({ ...reply("승인"), authorId: "another-owner" })).toBeDefined();
+        expect(
+          router.handleReply({ ...reply("승인"), channelId: "another-channel" }),
+        ).toBeUndefined();
+        expect(router.handleReply(reply("{}"))).toBeDefined();
+        await Promise.resolve();
+        expect(resolved).toBe(false);
+        router.handleReply(reply("승인"));
+        await expect(response).resolves.toEqual({ action: "accept", content: {} });
+      } finally {
+        router.cancelAll();
+      }
+    },
+  );
+
+  it("returns decline for an explicitly rejected empty confirmation", async () => {
+    const { router, sendQuestion } = setup();
+    const response = router.requestElicitation(
+      21,
+      {
+        serverName: "cua_repl",
+        threadId: "thread",
+        mode: "form",
+        message: "Allow this app?",
+        requestedSchema: { type: "object", properties: {} },
+      },
+      origin,
+    );
+    try {
+      await vi.waitFor(() => expect(sendQuestion).toHaveBeenCalledOnce());
+      router.handleReply(reply("거절"));
+      await expect(response).resolves.toEqual({ action: "decline", content: null });
+    } finally {
+      router.cancelAll();
+    }
+  });
+
+  it("expires an empty confirmation without granting permission", async () => {
+    vi.useFakeTimers();
+    const router = new DiscordQuestionRouter({
+      ownerId,
+      timeoutMs: 100,
+      sendQuestion: async () => ({ id: promptId }),
+    });
+    const response = router.requestElicitation(
+      22,
+      {
+        serverName: "cua_repl",
+        threadId: "thread",
+        mode: "form",
+        message: "Allow this app?",
+        requestedSchema: { type: "object", properties: {} },
+      },
+      origin,
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(response).resolves.toEqual({ action: "cancel", content: null });
+    expect(router.handleReply(reply("승인"))).toBe("이미 종료된 질문입니다.");
+  });
+
+  it("keeps malformed and credential-like empty forms closed", async () => {
+    const { router, sendQuestion } = setup();
+    for (const [message, requestedSchema] of [
+      ["Allow app?", { type: "object", properties: {}, required: ["missing"] }],
+      ["Allow app?", { type: "object", properties: {}, anyOf: [] }],
+      ["Enter your password", { type: "object", properties: {} }],
+    ] as const) {
+      await expect(
+        router.requestElicitation(
+          23,
+          {
+            serverName: "example",
+            threadId: "thread",
+            mode: "form",
+            message,
+            requestedSchema,
+          },
+          origin,
+        ),
+      ).resolves.toEqual({ action: "cancel", content: null });
+    }
+    expect(sendQuestion).not.toHaveBeenCalled();
+  });
+
+  it("does not accept a confirmation whose scope would be hidden or truncated", async () => {
+    const { router, sendQuestion } = setup();
+    for (const message of ["Approve https://example.com/action", "x".repeat(401)]) {
+      const response = router.requestElicitation(
+        24,
+        {
+          serverName: "example",
+          threadId: "thread",
+          mode: "form",
+          message,
+          requestedSchema: { type: "object", properties: {} },
+        },
+        origin,
+      );
+      try {
+        expect(sendQuestion).not.toHaveBeenCalled();
+        await expect(response).resolves.toEqual({ action: "cancel", content: null });
+      } finally {
+        router.cancelAll();
+      }
+    }
+  });
+
   it("cancels secret questions, credential forms, and external login flows without posting", async () => {
     const { router, sendQuestion } = setup();
     await expect(
