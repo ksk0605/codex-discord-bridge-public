@@ -406,6 +406,8 @@ describe("CodexSessionService thread operations", () => {
 
     expect(excludeTurns).toBe(true);
     expect(resumeCore).toEqual(startCore);
+    expect(startCore).not.toHaveProperty("approvalsReviewer");
+    expect(resumeCore).not.toHaveProperty("approvalsReviewer");
     expect(excludeTurns).toBe(true);
     expect(startInstructions).toBe(
       `Follow local instructions.\n\n${DISCORD_FILE_FALLBACK_INSTRUCTIONS}`,
@@ -417,28 +419,31 @@ describe("CodexSessionService thread operations", () => {
       cwd: await realpath(projectDirectory),
       runtimeWorkspaceRoots: [await realpath(projectDirectory), await realpath(inboxDirectory)],
       approvalPolicy: "on-request",
-      approvalsReviewer: "auto_review",
       sandbox: "workspace-write",
       model: "gpt-5",
       serviceTier: "default",
     });
   });
 
-  it("honors an explicit workspace reviewer over the bridge default", async () => {
-    const { client, request } = clientWith(async (method, params) => {
-      if (method === "thread/resume") return { thread: { id: params.threadId } };
-      throw new Error(`Unexpected method ${method}`);
-    });
-    await sessionService(client).resume(
-      THREAD_TWO,
-      profile({ approvalsReviewer: "user" }),
-      inboxDirectory,
-    );
-    expect(request).toHaveBeenCalledWith(
-      "thread/resume",
-      expect.objectContaining({ approvalsReviewer: "user" }),
-    );
-  });
+  it.each(["user", "auto_review"] as const)(
+    "preserves explicit reviewer %s on start and resume",
+    async (reviewer) => {
+      const { client, request } = clientWith(async (method, params) => {
+        if (method === "thread/start") return { thread: { id: THREAD_ONE } };
+        if (method === "thread/inject_items") return {};
+        if (method === "thread/resume") return { thread: { id: params.threadId } };
+        throw new Error(`Unexpected method ${method}`);
+      });
+      const sessions = sessionService(client);
+      await sessions.start(profile({ approvalsReviewer: reviewer }), inboxDirectory, OPERATION_ID);
+      await sessions.resume(THREAD_TWO, profile({ approvalsReviewer: reviewer }), inboxDirectory);
+      for (const method of ["thread/start", "thread/resume"])
+        expect(request).toHaveBeenCalledWith(
+          method,
+          expect.objectContaining({ approvalsReviewer: reviewer }),
+        );
+    },
+  );
 
   it("creates exactly one persisted thread and returns its nonempty ID", async () => {
     const { client, request } = clientWith(async () => ({

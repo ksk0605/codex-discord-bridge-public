@@ -610,7 +610,9 @@ function normalizedThreadConfiguration(workspace: NormalizedWorkspace): Record<s
     cwd: workspace.cwd,
     runtimeWorkspaceRoots: [...workspace.runtimeWorkspaceRoots],
     approvalPolicy: workspace.approvalPolicy,
-    approvalsReviewer: workspace.approvalsReviewer ?? "auto_review",
+    ...(workspace.approvalsReviewer === undefined
+      ? {}
+      : { approvalsReviewer: workspace.approvalsReviewer }),
     ...(workspace.permissions === undefined ? {} : { permissions: workspace.permissions }),
     ...(workspace.sandbox === undefined ? {} : { sandbox: workspace.sandbox }),
     ...(workspace.model === undefined ? {} : { model: workspace.model }),
