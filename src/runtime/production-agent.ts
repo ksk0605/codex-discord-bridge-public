@@ -34,6 +34,7 @@ import {
   type AtomicProgressObservationJournalOptions,
 } from "../discord/progress-journal.js";
 import { DiscordQuestionRouter } from "../discord/question-router.js";
+import { loadWorklog } from "../discord/worklog.js";
 import { BridgeError } from "../domain/errors.js";
 import type { AgentBinding, RegistryDocument } from "../domain/schemas.js";
 import { injectConfigPath, loadInjectConfig } from "../inject/config.js";
@@ -564,37 +565,16 @@ export async function createProductionAgentComponent(
   const progressJournal =
     options.createProgressJournal?.(progressJournalOptions) ??
     new AtomicProgressObservationJournal(progressJournalOptions);
-  const fixedProgressThread = await readFile(
-    join(context.paths.instanceDirectory(context.binding.id), "fixed-progress-thread.json"),
-    "utf8",
-  )
-    .then((value) => {
-      const config: unknown = JSON.parse(value);
-      if (
-        typeof config !== "object" ||
-        config === null ||
-        !("parentChannelId" in config) ||
-        !("threadId" in config) ||
-        typeof config.parentChannelId !== "string" ||
-        typeof config.threadId !== "string" ||
-        !/^\d{17,20}$/.test(config.parentChannelId) ||
-        !/^\d{17,20}$/.test(config.threadId) ||
-        ("enabled" in config && typeof config.enabled !== "boolean") ||
-        config.parentChannelId === config.threadId
-      ) {
-        throw new Error("Invalid fixed progress thread configuration.");
-      }
-      return {
-        parentChannelId: config.parentChannelId,
-        threadId: config.threadId,
-        enabled: !("enabled" in config) || config.enabled === true,
-      };
-    })
-    .catch((error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") reportError(error);
-      return undefined;
-    });
+  const worklogPath = join(
+    context.paths.instanceDirectory(context.binding.id),
+    "fixed-progress-thread.json",
+  );
+  const fixedProgressThread = await loadWorklog(worklogPath).catch((error: unknown) => {
+    reportError(error);
+    return null;
+  });
   const progressControllerOptions: DiscordProgressControllerOptions = {
+    ...(fixedProgressThread === null ? {} : { worklogPath }),
     ...(fixedProgressThread ? { fixedProgressThread } : {}),
     botUserId: context.bot.botUserId,
     journal: progressJournal,

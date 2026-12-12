@@ -27,6 +27,8 @@ import {
   type ProgressPumpDestination,
 } from "./progress-pump.js";
 
+import { type FixedProgressThread, saveWorklog } from "./worklog.js";
+
 const PROGRESS_UNAVAILABLE_NOTICE =
   "Progress display is unavailable; the Codex turn will continue.";
 const PROGRESS_THREAD_REDIRECT =
@@ -55,6 +57,7 @@ export interface DiscordProgressThreadIngress {
 export type DiscordProgressTransport = Pick<
   DiscordGatewayTransport,
   | "createProgressThread"
+  | "ensureWorklogThread"
   | "editMessage"
   | "inspectProgressCapabilities"
   | "inspectThread"
@@ -120,11 +123,8 @@ export type ProgressDeliveryOperation = (
 
 export interface DiscordProgressControllerOptions {
   readonly botUserId: string;
-  readonly fixedProgressThread?: {
-    readonly parentChannelId: string;
-    readonly threadId: string;
-    readonly enabled?: boolean;
-  };
+  readonly fixedProgressThread?: FixedProgressThread;
+  readonly worklogPath?: string;
   readonly createPump?: (destination: ProgressPumpDestination) => ProgressPump;
   readonly heartbeatIntervalMs?: number;
   readonly journal: ProgressObservationJournalPort;
@@ -273,7 +273,9 @@ export class DiscordProgressController {
   private readonly active = new Map<string, ActiveObservation>();
   private readonly beginning = new Map<string, Promise<ProgressBeginResult>>();
   private readonly botUserId: string;
-  private readonly fixedProgressThread: DiscordProgressControllerOptions["fixedProgressThread"];
+  private fixedProgressThread: FixedProgressThread | undefined;
+  private readonly worklogPath: string | undefined;
+  private updatingWorklog = false;
   private readonly createPump: (destination: ProgressPumpDestination) => ProgressPump;
   private readonly heartbeatIntervalMs: number;
   private readonly journal: ProgressObservationJournalPort;
@@ -293,6 +295,7 @@ export class DiscordProgressController {
   constructor(options: DiscordProgressControllerOptions) {
     this.botUserId = options.botUserId;
     this.fixedProgressThread = options.fixedProgressThread;
+    this.worklogPath = options.worklogPath;
     this.journal = options.journal;
     this.transport = options.transport;
     this.createPump = options.createPump ?? ((destination) => new DiscordProgressPump(destination));
@@ -330,6 +333,46 @@ export class DiscordProgressController {
       "quiesce wait",
     );
     this.timers = options.timers ?? defaultTimers;
+  }
+
+  async worklog(
+    channelId: string,
+    guildId: string,
+    ownerId: string,
+    enabled?: boolean,
+  ): Promise<string> {
+    const current = this.fixedProgressThread;
+    if (!this.worklogPath || !this.transport.ensureWorklogThread)
+      return "작업 기록 설정을 불러올 수 없습니다.";
+    if (current && current.parentChannelId !== channelId)
+      return "기존 작업 기록의 상위 채널에서 사용해 주세요.";
+    if (this.updatingWorklog) return "작업 기록 설정을 변경 중입니다.";
+    if (!current && enabled !== true)
+      return "고정 작업 기록이 없습니다. /codex worklog enabled:true 로 켤 수 있습니다.";
+    let notice = "";
+    if (enabled !== undefined) {
+      this.updatingWorklog = true;
+      try {
+        let threadId = current?.threadId;
+        if (enabled) {
+          const result = await this.transport.ensureWorklogThread(channelId, ownerId, threadId);
+          threadId = result.threadId;
+          if (!result.joined) notice = " 자동 참여에 실패했습니다. 링크에서 직접 참여해 주세요.";
+        }
+        if (!threadId) throw new Error("Missing work log destination.");
+        this.fixedProgressThread = await saveWorklog(this.worklogPath, {
+          parentChannelId: channelId,
+          threadId,
+          enabled,
+        });
+      } catch {
+        return "작업 기록 설정을 변경하지 못했습니다. 스레드 상태와 봇 권한을 확인해 주세요.";
+      } finally {
+        this.updatingWorklog = false;
+      }
+    }
+    const fixed = this.fixedProgressThread;
+    return `작업 기록 ${fixed?.enabled === false ? "꺼짐" : "켜짐"} · <https://discord.com/channels/${guildId}/${fixed?.threadId}>${notice}`;
   }
 
   async initializeAfterLogin(): Promise<void> {
@@ -849,7 +892,13 @@ export class DiscordProgressController {
               kind: "thread",
               ownerId: this.botUserId,
             });
-            return await this.transport.sendMessage(fixed.threadId, { content });
+            if (
+              this.fixedProgressThread === fixed &&
+              inspection.status === "found" &&
+              !inspection.locked
+            ) {
+              return await this.transport.sendMessage(fixed.threadId, { content });
+            }
           } catch (error) {
             this.report(error);
           }

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,7 @@ import type {
   ProgressPumpDestination,
   RenderedTerminal,
 } from "../../src/discord/progress-pump.js";
+import { loadWorklog } from "../../src/discord/worklog.js";
 import { BridgeError } from "../../src/domain/errors.js";
 import type {
   DiscordDeliveryReceipt,
@@ -303,6 +304,88 @@ afterEach(async () => {
 });
 
 describe("DiscordProgressController destination creation", () => {
+  it("loads legacy work logs and preserves the disabled state across restart", async () => {
+    const worklogPath = join(temporaryDirectory, "fixed-progress-thread.json");
+    const legacy = { parentChannelId: CHANNEL, threadId: MESSAGE };
+    expect(await loadWorklog(worklogPath)).toBeUndefined();
+    await writeFile(worklogPath, JSON.stringify(legacy));
+    const loaded = await loadWorklog(worklogPath);
+    expect(loaded).toEqual({ ...legacy, enabled: true });
+    if (!loaded) throw new Error("Expected legacy settings");
+    const progress = new DiscordProgressController({
+      botUserId: BOT,
+      worklogPath,
+      fixedProgressThread: loaded,
+      journal: journalPort(journal),
+      transport: { ...transport(), ensureWorklogThread: vi.fn() },
+    });
+    await progress.worklog(CHANNEL, GUILD, OWNER, false);
+    expect(await loadWorklog(worklogPath)).toEqual({ ...legacy, enabled: false });
+    await progress.stop();
+  });
+
+  it("does not create two work logs when enable requests overlap", async () => {
+    const worklogPath = join(temporaryDirectory, "fixed-progress-thread.json");
+    const gate = deferred<{ threadId: string; joined: boolean }>();
+    const ensureWorklogThread = vi.fn(() => gate.promise);
+    const progress = new DiscordProgressController({
+      botUserId: BOT,
+      worklogPath,
+      journal: journalPort(journal),
+      transport: { ...transport(), ensureWorklogThread },
+    });
+    const first = progress.worklog(CHANNEL, GUILD, OWNER, true);
+    expect(await progress.worklog(CHANNEL, GUILD, OWNER, true)).toContain("변경 중");
+    gate.resolve({ threadId: MESSAGE, joined: false });
+    expect(await first).toContain("직접 참여");
+    expect(ensureWorklogThread).toHaveBeenCalledTimes(1);
+    expect((await loadWorklog(worklogPath))?.threadId).toBe(MESSAGE);
+    await progress.stop();
+  });
+
+  it("enables one persistent work log, reuses it, and stops appends without deleting history", async () => {
+    const discord = transport();
+    const pumps: ImmediatePump[] = [];
+    const worklogPath = join(temporaryDirectory, "fixed-progress-thread.json");
+    const ensureWorklogThread = vi.fn(async () => ({ threadId: MESSAGE, joined: true }));
+    const progress = new DiscordProgressController({
+      botUserId: BOT,
+      worklogPath,
+      journal: journalPort(journal),
+      transport: { ...discord, ensureWorklogThread },
+      createPump: pumpFactory(pumps),
+      now: () => new Date(NOW),
+    });
+    await progress.worklog(CHANNEL, GUILD, OWNER);
+    expect(ensureWorklogThread).not.toHaveBeenCalled();
+    const link = `https://discord.com/channels/${GUILD}/${MESSAGE}`;
+    expect(await progress.worklog(CHANNEL, GUILD, OWNER, true)).toContain(link);
+    expect(ensureWorklogThread).toHaveBeenCalledWith(CHANNEL, OWNER, undefined);
+    expect(await progress.worklog(USER_THREAD, GUILD, OWNER, true)).not.toContain(link);
+    expect(ensureWorklogThread).toHaveBeenCalledTimes(1);
+    await progress.begin(guildSource());
+    const append = (content: string) =>
+      pumps[0]?.destination.append(content, new AbortController().signal);
+    await append("on");
+    await progress.worklog(CHANNEL, GUILD, OWNER, false);
+    await append("off");
+    expect(JSON.parse(await readFile(worklogPath, "utf8"))).toEqual({
+      parentChannelId: CHANNEL,
+      threadId: MESSAGE,
+      enabled: false,
+    });
+    expect(await progress.worklog(CHANNEL, GUILD, OWNER)).toContain("꺼짐");
+    await progress.worklog(CHANNEL, GUILD, OWNER, true);
+    expect(ensureWorklogThread).toHaveBeenLastCalledWith(CHANNEL, OWNER, MESSAGE);
+    await append("again");
+    expect(discord.sendMessage.mock.calls.filter((call) => call[0] === MESSAGE)).toEqual([
+      [MESSAGE, { content: "on" }],
+      [MESSAGE, { content: "again" }],
+    ]);
+    expect(discord.createProgressThread).not.toHaveBeenCalled();
+    await progress.stop();
+  });
+
   it.each([true, false])(
     "keeps one parent status with fixed thread enabled=%s",
     async (enabled) => {

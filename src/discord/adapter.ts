@@ -79,6 +79,7 @@ export interface DiscordCommandEvent extends DiscordLocatedEvent {
   readonly userId: string;
   readonly subcommand: string;
   readonly confirm?: boolean;
+  readonly enabled?: boolean;
   readonly bot?: string;
   readonly workspace?: string;
   readonly name?: string;
@@ -181,6 +182,11 @@ export interface DiscordGatewayTransport {
     payload: Pick<DiscordMessagePayload, "content">,
   ): Promise<{ id: string }>;
   setProgressThreadState(threadId: string, state: DiscordProgressThreadState): Promise<void>;
+  ensureWorklogThread?(
+    channelId: string,
+    ownerId: string,
+    threadId?: string,
+  ): Promise<{ threadId: string; joined: boolean }>;
   inspectThread(threadId: string): Promise<DiscordThreadInspection>;
   inspectProgressCapabilities(channelId: string): Promise<DiscordProgressCapabilities>;
 }
@@ -261,6 +267,7 @@ export interface DiscordObservationSource extends TurnProgressSource {
 }
 
 export interface DiscordObservationIngress {
+  worklog?(channelId: string, guildId: string, ownerId: string, enabled?: boolean): Promise<string>;
   begin(source: DiscordObservationSource): Promise<{
     readonly durable: boolean;
     readonly kind: "thread" | "inPlace" | "none";
@@ -1081,6 +1088,18 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
         case "stop":
           result = await this.options.manager.stop();
           break;
+        case "worklog":
+          if (event.location !== "guild" || !event.guildId || !this.observation.worklog) {
+            result = "봇이 연결된 서버의 상위 텍스트 채널에서 사용해 주세요.";
+            break;
+          }
+          result = await this.observation.worklog(
+            event.channelId,
+            event.guildId,
+            event.userId,
+            event.enabled,
+          );
+          break;
         case "restart":
           result = await this.options.manager.restart();
           break;
@@ -1798,6 +1817,7 @@ export class DiscordJsGatewayTransport implements DiscordGatewayTransport {
       const location = interactionLocation(interaction.guildId, interaction.channel);
       const subcommand = interaction.options.getSubcommand(false) ?? "";
       const parentId = parentChannelId(interaction.channel);
+      const enabled = subcommand === "worklog" ? interaction.options.getBoolean("enabled") : null;
       const confirm = subcommand === "new" ? interaction.options.getBoolean("confirm") : null;
       const bot = subcommand === "spawn" ? interaction.options.getString("bot") : null;
       const workspace = subcommand === "spawn" ? interaction.options.getString("workspace") : null;
@@ -1812,6 +1832,7 @@ export class DiscordJsGatewayTransport implements DiscordGatewayTransport {
         subcommand,
         ...(interaction.guildId === null ? {} : { guildId: interaction.guildId }),
         ...(parentId === undefined ? {} : { parentChannelId: parentId }),
+        ...(enabled === null ? {} : { enabled }),
         ...(confirm === null ? {} : { confirm }),
         ...(bot === null ? {} : { bot }),
         ...(workspace === null ? {} : { workspace }),
@@ -2037,6 +2058,39 @@ export class DiscordJsGatewayTransport implements DiscordGatewayTransport {
         notFound: "Discord progress parent channel was not found.",
         failed: "Discord progress permission inspection failed.",
       });
+    }
+  }
+
+  async ensureWorklogThread(channelId: string, ownerId: string, threadId?: string) {
+    const botUserId = this.requireBotUserId();
+    const channel = await this.client.channels.fetch(threadId ?? channelId, { force: true });
+    if (!channel || channel.id !== (threadId ?? channelId)) {
+      throw new BridgeError("CONFIGURATION", "Work log channel unavailable.");
+    }
+    const thread =
+      threadId === undefined && channel.type === ChannelType.GuildText
+        ? await channel.threads.create({
+            name: "Codex 작업 기록",
+            type: ChannelType.PublicThread,
+            autoArchiveDuration: 1440,
+            reason: PROGRESS_THREAD_REASON,
+          })
+        : channel;
+    if (
+      !thread.isThread() ||
+      thread.parentId !== channelId ||
+      thread.ownerId !== botUserId ||
+      thread.locked
+    ) {
+      throw new BridgeError("CONFIGURATION", "Invalid or locked work log thread.");
+    }
+    if (thread.archived) await thread.setArchived(false, PROGRESS_THREAD_REASON);
+    // Retain the thread even if Discord won't let us subscribe the owner.
+    try {
+      await thread.members.add(ownerId);
+      return { threadId: thread.id, joined: true };
+    } catch {
+      return { threadId: thread.id, joined: false };
     }
   }
 

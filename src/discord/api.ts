@@ -75,9 +75,11 @@ const [
   spawnSubcommand,
   stopSubcommand,
   restartSubcommand,
+  worklogSubcommand,
 ] = CODEX_COMMAND.options;
 const nameOption = modelSubcommand.options[0];
 const effortOption = reasoningSubcommand.options[0];
+const enabledOption = worklogSubcommand.options[0];
 const confirmOption = newSubcommand.options[0];
 const steerTextOption = steerSubcommand.options[0];
 const botOption = spawnSubcommand.options[0];
@@ -230,6 +232,23 @@ const RegisteredCommandSchema = z
           name: z.literal(restartSubcommand.name),
           description: z.literal(restartSubcommand.description),
           options: z.never().optional(),
+        })
+        .passthrough(),
+      z
+        .object({
+          type: z.literal(worklogSubcommand.type),
+          name: z.literal(worklogSubcommand.name),
+          description: z.literal(worklogSubcommand.description),
+          options: z.tuple([
+            z
+              .object({
+                type: z.literal(enabledOption.type),
+                name: z.literal(enabledOption.name),
+                description: z.literal(enabledOption.description),
+                required: z.literal(enabledOption.required).optional(),
+              })
+              .passthrough(),
+          ]),
         })
         .passthrough(),
     ]),

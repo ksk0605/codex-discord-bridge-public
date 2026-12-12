@@ -1151,6 +1151,23 @@ describe("DiscordGatewayAdapter", () => {
     expect(responses.join(" ")).toContain("new-agent");
   });
 
+  it("only lets the owner manage work logs in an allowed parent channel", async () => {
+    const worklog = vi.fn(async () => "기록 꺼짐");
+    const context = fixture(undefined, undefined, { worklog });
+    const parent = {
+      channelId: CHANNEL,
+      location: "guild",
+      guildId: GUILD,
+      enabled: false,
+    } as const;
+    await runCommand(context, "worklog");
+    await runCommand(context, "worklog", { ...parent, userId: USER });
+    await runCommand(context, "worklog", { ...parent, channelId: CATEGORY });
+    expect(worklog).not.toHaveBeenCalled();
+    expect((await runCommand(context, "worklog", parent)).responses).toEqual(["기록 꺼짐"]);
+    expect(worklog).toHaveBeenCalledExactlyOnceWith(CHANNEL, GUILD, OWNER, false);
+  });
+
   it("keeps model controls owner-only and limited to allowed guild channels", async () => {
     const context = fixture();
 
@@ -2240,6 +2257,84 @@ describe("DiscordJsGatewayTransport", () => {
     active.abort();
     await expect(uploading).rejects.toThrow();
     expect(waitingStream.destroyed).toBe(true);
+  });
+
+  it.each([true, false, null])(
+    "passes the worklog switch %s through the gateway",
+    async (enabled) => {
+      const emitter = Object.assign(new EventEmitter(), { user: { id: BOT } });
+      const transport = new DiscordJsGatewayTransport(emitter as unknown as Client);
+      const handler = vi.fn(async (_event: DiscordCommandEvent) => undefined);
+      transport.onCommand(handler);
+      const getBoolean = vi.fn(() => enabled);
+      emitter.emit(Events.InteractionCreate, {
+        id: MESSAGE,
+        commandName: "codex",
+        channelId: CHANNEL,
+        guildId: GUILD,
+        channel: { isThread: () => false },
+        user: { id: OWNER },
+        options: { getSubcommand: () => "worklog", getBoolean },
+        isChatInputCommand: () => true,
+      });
+      await vi.waitFor(() => expect(handler).toHaveBeenCalledOnce());
+      expect(getBoolean).toHaveBeenCalledExactlyOnceWith("enabled");
+      expect(handler.mock.calls[0]?.[0].enabled).toBe(enabled ?? undefined);
+    },
+  );
+
+  it("creates a public thread under the selected text channel only on first enable", async () => {
+    const add = vi.fn();
+    const create = vi.fn(async () => ({
+      id: MESSAGE,
+      parentId: CHANNEL,
+      ownerId: BOT,
+      isThread: () => true,
+      members: { add },
+    }));
+    const transport = new DiscordJsGatewayTransport({
+      user: { id: BOT },
+      channels: {
+        fetch: async () => ({ id: CHANNEL, type: ChannelType.GuildText, threads: { create } }),
+      },
+    } as unknown as Client);
+    expect(await transport.ensureWorklogThread(CHANNEL, OWNER)).toEqual({
+      threadId: MESSAGE,
+      joined: true,
+    });
+    expect(create).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: ChannelType.PublicThread }),
+    );
+    expect(add).toHaveBeenCalledExactlyOnceWith(OWNER);
+  });
+
+  it("only adds the owner to an unlocked work log belonging to this bot and parent", async () => {
+    const add = vi.fn();
+    const thread = {
+      id: MESSAGE,
+      parentId: CHANNEL,
+      isThread: () => true,
+      ownerId: USER,
+      locked: false,
+      archived: false,
+      members: { add },
+    };
+    const transport = new DiscordJsGatewayTransport({
+      user: { id: BOT },
+      channels: { fetch: async () => thread },
+    } as unknown as Client);
+    await expect(transport.ensureWorklogThread(CHANNEL, OWNER, MESSAGE)).rejects.toThrow();
+    thread.ownerId = BOT;
+    thread.locked = true;
+    await expect(transport.ensureWorklogThread(CHANNEL, OWNER, MESSAGE)).rejects.toThrow();
+    thread.locked = false;
+    await expect(transport.ensureWorklogThread(CATEGORY, OWNER, MESSAGE)).rejects.toThrow();
+    expect(add).not.toHaveBeenCalled();
+    expect(await transport.ensureWorklogThread(CHANNEL, OWNER, MESSAGE)).toMatchObject({
+      threadId: MESSAGE,
+      joined: true,
+    });
+    expect(add).toHaveBeenCalledExactlyOnceWith(OWNER);
   });
 
   it("parses only the model option for the model subcommand", async () => {

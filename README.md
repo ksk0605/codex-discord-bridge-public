@@ -98,6 +98,20 @@ the prompt or use the approval buttons on an approval card.
 Use `/codex steer text:<correction>` to send a correction to a running turn from the same
 Discord channel or thread where you started it. Regular messages remain separate queued turns.
 
+### Keep a Discord work log
+
+The bot owner can run these commands in an allowed server text channel.
+
+- `/codex worklog enabled:true` creates or reuses one work log thread and adds you to it.
+  Members with access to the parent channel can see the public thread. The bridge posts
+  progress updates there and keeps the conversation in the parent channel.
+- `/codex worklog` shows the current setting and thread link privately.
+- `/codex worklog enabled:false` stops new entries and keeps the existing messages.
+
+Each agent remembers one parent channel and thread across restarts. Other channels keep
+their usual behavior. Existing fixed threads stay enabled by default. Run the enable
+command again to rejoin a thread you left.
+
 Refresh the slash command on existing bridge bots after upgrading:
 
 ```bash

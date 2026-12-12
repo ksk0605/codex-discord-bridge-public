@@ -125,6 +125,19 @@ const CODEX_COMMAND = {
       name: "restart",
       description: "Restart the current Codex agent",
     },
+    {
+      type: 1,
+      name: "worklog",
+      description: "Show or change the fixed work log thread for this channel",
+      options: [
+        {
+          type: 5,
+          name: "enabled",
+          description: "Post work updates in the thread",
+          required: false,
+        },
+      ],
+    },
   ],
 } as const;
 
@@ -601,7 +614,7 @@ describe("verifyBotToken", () => {
 });
 
 describe("registerApplicationCommands", () => {
-  it("bulk-overwrites the single global codex command with ten subcommands", async () => {
+  it("bulk-overwrites the single global codex command with eleven subcommands", async () => {
     const fake = await startDiscordServer();
 
     await expect(
@@ -628,6 +641,7 @@ describe("registerApplicationCommands", () => {
     const fake = await startDiscordServer(async (request, response) => {
       await readJsonRequest(request);
       const command = registeredCommand();
+      delete requireCommandOption(requireCommandOption(command, "worklog"), "enabled").required;
       delete requireCommandOption(requireCommandOption(command, "new"), "confirm").required;
       sendJson(response, 200, [command]);
     });

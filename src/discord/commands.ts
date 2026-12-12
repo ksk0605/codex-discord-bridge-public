@@ -79,6 +79,19 @@ export const CODEX_COMMAND = {
     },
     { type: 1, name: "stop", description: "Stop the current Codex agent" },
     { type: 1, name: "restart", description: "Restart the current Codex agent" },
+    {
+      type: 1,
+      name: "worklog",
+      description: "Show or change the fixed work log thread for this channel",
+      options: [
+        {
+          type: 5,
+          name: "enabled",
+          description: "Post work updates in the thread",
+          required: false,
+        },
+      ],
+    },
   ],
 } as const;
 
