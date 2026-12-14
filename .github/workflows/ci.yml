@@ -18,6 +18,14 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Install zsh for command prechecks
+        if: runner.os == 'Linux'
+        run: |
+          if [ ! -x /bin/zsh ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zsh
+          fi
+          /bin/zsh --version
       - run: npm ci --ignore-scripts
       - run: npm run native:build
       - run: npm run build
