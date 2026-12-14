@@ -2136,6 +2136,21 @@ describe("AgentRuntime", () => {
       turnId: "turn-1",
     });
     expect(session.steer).toHaveBeenCalledExactlyOnceWith(binding.threadId, "turn-1", "correction");
+    const followup = { ...input, ...origin, text: "new follow-up" };
+    await runtime.steer(origin, followup, target);
+    expect(session.steer).toHaveBeenLastCalledWith(
+      binding.threadId,
+      "turn-1",
+      expect.stringContaining("BEGIN UNTRUSTED DISCORD METADATA"),
+    );
+    expect(session.steer).toHaveBeenLastCalledWith(
+      binding.threadId,
+      "turn-1",
+      expect.stringContaining(followup.text),
+    );
+    await expect(
+      runtime.steer(origin, { ...followup, authorId: "444" }, target),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     expect(session.starts).toHaveLength(1);
     session.emit({ method: "turn/completed", threadId: binding.threadId, turnId: "turn-1" });
     await started;

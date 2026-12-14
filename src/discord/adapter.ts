@@ -47,7 +47,7 @@ import type { TurnInput } from "../runtime/turn-queue.js";
 import { accessPolicyRevision } from "../storage/registry.js";
 import { type DiscordAccessEvent, evaluateDiscordAccess } from "./access.js";
 import type { DiscordAttachmentStorePort, DiscordMessageAttachment } from "./attachments.js";
-import { type CodexSubcommand, MAX_STEER_TEXT_LENGTH } from "./commands.js";
+import { type CodexSubcommand, MAX_COMMAND_TEXT_LENGTH } from "./commands.js";
 import { redactDiscordSecrets } from "./format.js";
 import { chunkDiscordMarkdown } from "./markdown-tables.js";
 import { type DiscordQuestionRouter, QUESTION_BUTTON_PREFIX } from "./question-router.js";
@@ -238,7 +238,7 @@ export interface DiscordAgentRuntime {
   getSteerTarget?(origin: TurnSteerOrigin): TurnSteerTarget | undefined;
   steer?(
     origin: TurnSteerOrigin,
-    text: string,
+    input: string | TurnInput,
     target: TurnSteerTarget,
   ): Promise<{ turnId: string }>;
   newSession(confirm: boolean, creationKey: string): Promise<{ threadId: string }>;
@@ -428,14 +428,18 @@ function accessEvent(
   };
 }
 
-function observationSource(event: DiscordMessageEvent): DiscordObservationSource {
+function observationSource(
+  event: DiscordMessageEvent | DiscordCommandEvent,
+): DiscordObservationSource {
   return Object.freeze({
     channelId: event.channelId,
     ...(event.guildId === undefined ? {} : { guildId: event.guildId }),
     location: event.location,
     messageId: event.id,
     ...(event.parentChannelId === undefined ? {} : { parentChannelId: event.parentChannelId }),
-    ...(event.threadOwnerId === undefined ? {} : { threadOwnerId: event.threadOwnerId }),
+    ...(!("threadOwnerId" in event) || event.threadOwnerId === undefined
+      ? {}
+      : { threadOwnerId: event.threadOwnerId }),
   });
 }
 
@@ -743,6 +747,13 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
     let handedOff = false;
     let progressSource: DiscordObservationSource | undefined;
     try {
+      // Pin the turn before any asynchronous work. Never steer a successor.
+      const origin: TurnSteerOrigin = {
+        channelId: event.channelId,
+        authorId: event.authorId,
+        ...(event.guildId === undefined ? {} : { guildId: event.guildId }),
+      };
+      const target = this.options.runtime.getSteerTarget?.(origin);
       const { bot, policy } = await this.messageSnapshot(event);
       const decision = evaluateDiscordAccess({
         bot,
@@ -813,29 +824,45 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       try {
         const attachments =
           event.attachments.length === 0 ? [] : await this.persistAttachments(event);
-        const enqueue = () => {
-          if (this.quiescing) {
-            throw new BridgeError("CONFLICT", "Discord adapter is stopping.");
-          }
-          return this.options.runtime.enqueue({
-            channelId: event.channelId,
-            messageId: event.id,
-            authorId: event.authorId,
-            ...(event.guildId === undefined ? {} : { guildId: event.guildId }),
-            ...(event.parentChannelId === undefined
-              ? {}
-              : { parentChannelId: event.parentChannelId }),
-            text: event.content,
-            ...(attachments.length === 0 ? {} : { attachments: [...attachments] }),
-          });
+        const input: TurnInput = {
+          ...origin,
+          messageId: event.id,
+          ...(event.parentChannelId === undefined
+            ? {}
+            : { parentChannelId: event.parentChannelId }),
+          text: event.content,
+          ...(attachments.length === 0 ? {} : { attachments: [...attachments] }),
         };
         const prepareHandoff = async () => {
+          if (this.quiescing) throw new BridgeError("CONFLICT", "Discord adapter is stopping.");
+          const runtime = this.options.runtime;
+          if (target && runtime.steer) {
+            const current = runtime.getSteerTarget?.(origin);
+            if (current?.threadId === target.threadId && current.turnId === target.turnId) {
+              // A lost acknowledgement may still mean delivery. Never retry the RPC as a turn.
+              stage = "steer";
+              await runtime.steer(origin, input, target);
+              handedOff = true;
+              if (progressStarted && progressSource) {
+                await this.observation
+                  .terminal(progressSource, {
+                    type: "terminal",
+                    status: "completed",
+                    message: "진행 중인 작업에 전달했습니다.",
+                  })
+                  .catch((error) => this.reportError(error));
+              }
+              return;
+            }
+          }
           if (!progressStarted || progressSource === undefined) return;
           await this.observation.queued(progressSource).catch((error) => this.reportError(error));
         };
         const enqueueAccepted = () => {
+          if (handedOff) return Promise.resolve();
           stage = "enqueue";
-          const completion = enqueue();
+          if (this.quiescing) throw new BridgeError("CONFLICT", "Discord adapter is stopping.");
+          const completion = this.options.runtime.enqueue(input);
           handedOff = true;
           this.recordIngress(event, "enqueued");
           stage = "runtime";
@@ -857,7 +884,10 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       if (progressStarted && !handedOff && progressSource !== undefined) {
         await this.observation
           .terminal(progressSource, {
-            message: "Discord ingress failed before enqueue.",
+            message:
+              stage === "steer"
+                ? "진행 중인 작업에 전달됐는지 확인하지 못했습니다."
+                : "Discord ingress failed before enqueue.",
             status: "failed",
             type: "terminal",
           })
@@ -866,7 +896,10 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       if (sourceAllowed) {
         await this.options.transport
           .sendMessage(event.channelId, {
-            content: "요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+            content:
+              stage === "steer"
+                ? "전달 여부를 확인하지 못했습니다. 중복 방지를 위해 대기열에는 넣지 않았습니다."
+                : "요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
             replyToMessageId: event.id,
           })
           .catch((sendError) => this.reportError(sendError));
@@ -881,6 +914,14 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
   // are answered in the channel. The whole delivery, including the queued turn, counts as
   // an active handler so stop() waits for it before destroying the transport.
   async injectTurn(input: DiscordInjectedTurn): Promise<DiscordInjectedReceipt> {
+    return this.submitPostedTurn(input);
+  }
+
+  // Slash interactions need a real channel message to anchor progress and the final reply.
+  private async submitPostedTurn(
+    input: DiscordInjectedTurn,
+    command?: DiscordCommandEvent,
+  ): Promise<DiscordInjectedReceipt> {
     if (!this.started || this.quiescing) {
       throw new BridgeError("CONFLICT", "Discord adapter is not accepting turns.");
     }
@@ -891,7 +932,7 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
     this.activeMessageHandlers.add(lifetime);
     void lifetime.finally(() => this.activeMessageHandlers.delete(lifetime));
     try {
-      const { receipt, completion } = await this.deliverInjectedTurn(input);
+      const { receipt, completion } = await this.deliverPostedTurn(input, command);
       void completion.finally(settle);
       return receipt;
     } catch (error) {
@@ -925,17 +966,25 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       .catch((error) => this.reportError(error));
   }
 
-  private async deliverInjectedTurn(
+  private async deliverPostedTurn(
     input: DiscordInjectedTurn,
+    command?: DiscordCommandEvent,
   ): Promise<{ receipt: DiscordInjectedReceipt; completion: Promise<void> }> {
     const posted = await this.options.transport.sendMessage(input.channelId, {
       content: input.visibleText ?? input.text,
     });
-    const source: DiscordObservationSource = Object.freeze({
+    const guildId = command?.guildId ?? posted.guildId;
+    const context = {
       channelId: input.channelId,
-      ...(posted.guildId === undefined ? {} : { guildId: posted.guildId }),
-      location: posted.guildId === undefined ? ("dm" as const) : ("guild" as const),
       messageId: posted.id,
+      ...(guildId === undefined ? {} : { guildId }),
+      ...(command?.parentChannelId === undefined
+        ? {}
+        : { parentChannelId: command.parentChannelId }),
+    };
+    const source: DiscordObservationSource = Object.freeze({
+      ...context,
+      location: command?.location ?? (guildId === undefined ? "dm" : "guild"),
     });
     const replyFailure = () =>
       this.options.transport
@@ -963,20 +1012,20 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
       if (progressStarted) {
         await this.observation.queued(source).catch((error) => this.reportError(error));
       }
-      const durableInput: TurnInput = {
-        channelId: input.channelId,
-        messageId: posted.id,
+      const persist = command === undefined && this.options.persistInjected !== undefined;
+      const turn: TurnInput = {
+        ...context,
         authorId: input.authorId,
-        ...(posted.guildId === undefined ? {} : { guildId: posted.guildId }),
+        ...(command === undefined ? {} : { interactionId: command.id }),
         ...(input.announceChannelId === undefined
           ? {}
           : { announceChannelId: input.announceChannelId }),
         ...(input.freshThread === true ? { freshThread: true } : {}),
         text: input.text,
-        ...(this.options.persistInjected === undefined ? {} : { deliveryId: posted.id }),
+        ...(persist ? { deliveryId: posted.id } : {}),
       };
-      await this.options.persistInjected?.(durableInput);
-      completion = this.options.runtime.enqueue(durableInput);
+      if (persist) await this.options.persistInjected?.(turn);
+      completion = this.options.runtime.enqueue(turn);
     } catch (error) {
       this.reportError(error);
       if (progressStarted) {
@@ -1057,6 +1106,28 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
         case "new":
           result = await this.options.runtime.newSession(event.confirm === true, randomUUID());
           break;
+        case "queue": {
+          const text = event.text?.trim();
+          if (!text || text.length > MAX_COMMAND_TEXT_LENGTH) {
+            result = `작업 내용을 1–${MAX_COMMAND_TEXT_LENGTH}자로 입력해 주세요.`;
+            break;
+          }
+          if (await this.observation.isProgressOnlyThread(observationSource(event))) {
+            result = "작업 기록 스레드에서는 요청할 수 없습니다. 원래 채널에서 실행해 주세요.";
+            break;
+          }
+          await this.submitPostedTurn(
+            {
+              channelId: event.channelId,
+              authorId: event.userId,
+              text,
+              visibleText: "별도 작업 요청을 받았습니다.",
+            },
+            event,
+          );
+          result = "별도 작업으로 대기열에 넣었습니다.";
+          break;
+        }
         case "steer": {
           if (
             steerOrigin === undefined ||
@@ -1067,8 +1138,8 @@ export class DiscordGatewayAdapter implements AgentRuntimeOutput {
             break;
           }
           const text = event.text?.trim();
-          if (!text || text.length > MAX_STEER_TEXT_LENGTH) {
-            result = `정정 내용을 1–${MAX_STEER_TEXT_LENGTH}자로 입력해 주세요.`;
+          if (!text || text.length > MAX_COMMAND_TEXT_LENGTH) {
+            result = `정정 내용을 1–${MAX_COMMAND_TEXT_LENGTH}자로 입력해 주세요.`;
             break;
           }
           await this.options.runtime.steer(steerOrigin, text, steerTarget);
@@ -1823,7 +1894,10 @@ export class DiscordJsGatewayTransport implements DiscordGatewayTransport {
       const workspace = subcommand === "spawn" ? interaction.options.getString("workspace") : null;
       const name = subcommand === "model" ? interaction.options.getString("name") : null;
       const effort = subcommand === "reasoning" ? interaction.options.getString("effort") : null;
-      const text = subcommand === "steer" ? interaction.options.getString("text") : null;
+      const text =
+        subcommand === "steer" || subcommand === "queue"
+          ? interaction.options.getString("text")
+          : null;
       const event: DiscordCommandEvent = {
         id: interaction.id,
         channelId: interaction.channelId,

@@ -483,15 +483,20 @@ export class AgentRuntime {
 
   async steer(
     origin: TurnSteerOrigin,
-    text: string,
+    input: string | TurnInput,
     target: TurnSteerTarget,
   ): Promise<{ turnId: string }> {
-    if (
-      typeof text !== "string" ||
-      text.trim().length === 0 ||
-      text.length > DISCORD_MESSAGE_LIMIT
+    if (typeof input === "string") {
+      if (!input.trim() || input.length > DISCORD_MESSAGE_LIMIT) {
+        throw new BridgeError("INVALID_ARGUMENT", "Discord steering text is empty or too long.");
+      }
+    } else if (
+      input.authorId !== origin.authorId ||
+      input.channelId !== origin.channelId ||
+      input.guildId !== origin.guildId ||
+      (!input.text.trim() && !input.attachments?.length)
     ) {
-      throw new BridgeError("INVALID_ARGUMENT", "Discord steering text is empty or too long.");
+      throw new BridgeError("INVALID_ARGUMENT", "Invalid Discord steering message.");
     }
     const current = this.getSteerTarget(origin);
     if (
@@ -508,6 +513,7 @@ export class AgentRuntime {
     if (session?.steer === undefined) {
       throw new BridgeError("CONFIGURATION", "The Codex session does not support steering.");
     }
+    const text = typeof input === "string" ? input : formatTurnInput(input);
     const result = await session.steer(current.threadId, current.turnId, text);
     if (result.turnId !== current.turnId) {
       throw new BridgeError("RUNTIME", "Codex acknowledged steering for a different turn.");
@@ -771,15 +777,7 @@ export class AgentRuntime {
       model: effective.requestModel,
       effort: effective.reasoningEffort,
     };
-    const input = formatDiscordTurnInput({
-      channelId: item.channelId,
-      messageId: item.messageId,
-      authorId: item.authorId,
-      ...(item.guildId === undefined ? {} : { guildId: item.guildId }),
-      ...(item.parentChannelId === undefined ? {} : { parentChannelId: item.parentChannelId }),
-      ...(item.attachments === undefined ? {} : { attachments: [...item.attachments] }),
-      body: item.text,
-    });
+    const input = formatTurnInput(item);
     let turnSession = session;
     let turnBinding = binding;
     let barrier = this.openPendingStart(turnSession, turnBinding, item);
@@ -1723,6 +1721,18 @@ export class AgentRuntime {
 function boundedAppend(current: string, next: string, limit: number): string {
   if (current.length >= limit) return current;
   return current + next.slice(0, limit - current.length);
+}
+
+function formatTurnInput(item: TurnItem) {
+  return formatDiscordTurnInput({
+    channelId: item.channelId,
+    messageId: item.messageId,
+    authorId: item.authorId,
+    ...(item.guildId === undefined ? {} : { guildId: item.guildId }),
+    ...(item.parentChannelId === undefined ? {} : { parentChannelId: item.parentChannelId }),
+    ...(item.attachments === undefined ? {} : { attachments: [...item.attachments] }),
+    body: item.text,
+  });
 }
 
 function sourceFor(item: TurnItem): DiscordTurnSource {

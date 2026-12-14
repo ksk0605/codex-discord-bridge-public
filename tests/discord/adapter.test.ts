@@ -1381,6 +1381,83 @@ describe("DiscordGatewayAdapter", () => {
     expect(context.approval.handleInteraction).not.toHaveBeenCalled();
   });
 
+  it.each(["follow up", ""])(
+    "steers ordinary messages including files (%s) once",
+    async (content) => {
+      const stored = [localAttachment()];
+      const c = fixture(document(), { persist: vi.fn(async () => stored) });
+      const target = { threadId: "thread", turnId: "turn-1" };
+      c.runtime.getSteerTarget.mockReturnValue(target);
+      await c.adapter.handleMessage(
+        message({ authorId: OWNER, content, attachments: [incomingAttachment()] }),
+      );
+      expect(c.runtime.steer).toHaveBeenCalledExactlyOnceWith(
+        { channelId: DM, authorId: OWNER },
+        { channelId: DM, authorId: OWNER, messageId: MESSAGE, text: content, attachments: stored },
+        target,
+      );
+      expect(c.runtime.enqueue).not.toHaveBeenCalled();
+      expect(c.observation.queued).not.toHaveBeenCalled();
+      expect(c.observation.terminal).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ status: "completed" }),
+      );
+    },
+  );
+
+  it("queues once if the original turn was replaced while preparing a message", async () => {
+    const c = fixture();
+    c.runtime.getSteerTarget
+      .mockReturnValueOnce({ threadId: "thread", turnId: "turn-1" })
+      .mockReturnValue({ threadId: "thread", turnId: "turn-2" });
+    await c.adapter.handleMessage(message({ authorId: OWNER }));
+    expect(c.runtime.steer).not.toHaveBeenCalled();
+    expect(c.runtime.enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it("never replays an unacknowledged steer as a separate turn", async () => {
+    const c = fixture();
+    c.runtime.getSteerTarget.mockReturnValue({ threadId: "thread", turnId: "turn-1" });
+    c.runtime.steer.mockRejectedValueOnce(new Error("no ack"));
+    await c.adapter.handleMessage(message({ authorId: OWNER }));
+    expect(c.runtime.enqueue).not.toHaveBeenCalled();
+    expect(c.observation.terminal).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ status: "failed" }),
+    );
+    expect(c.transport.sent[0]?.content).toContain("전달");
+  });
+
+  it("queues a separate turn on explicit request with a replyable anchor", async () => {
+    const c = fixture();
+    await c.adapter.start("discord-token");
+    c.runtime.getSteerTarget.mockReturnValue({ threadId: "thread", turnId: "turn-1" });
+    const { responses, event } = await runCommand(c, "queue", { text: "separate task" });
+    expect(c.runtime.steer).not.toHaveBeenCalled();
+    expect(c.runtime.enqueue).toHaveBeenCalledExactlyOnceWith({
+      authorId: OWNER,
+      channelId: DM,
+      messageId: "900000000000000001",
+      interactionId: event.id,
+      text: "separate task",
+    });
+    expect(c.transport.sent[0]?.content).not.toContain("separate task");
+    expect(responses[0]).toContain("대기열");
+    await c.adapter.stop();
+  });
+
+  it("rejects invalid, unauthorized and worklog queue commands before posting", async () => {
+    const c = fixture();
+    await c.adapter.start("discord-token");
+    for (const text of ["  ", "x".repeat(2001)]) await runCommand(c, "queue", { text });
+    await runCommand(c, "queue", { userId: USER, text: "unauthorized" });
+    vi.mocked(c.observation.isProgressOnlyThread).mockResolvedValue(true);
+    await runCommand(c, "queue", { text: "worklog" });
+    expect(c.transport.sent).toHaveLength(0);
+    expect(c.runtime.enqueue).not.toHaveBeenCalled();
+    await c.adapter.stop();
+  });
+
   it("steers only the turn that was active before Discord acknowledgement", async () => {
     const context = fixture();
     const captured = { threadId: "thread", turnId: "turn-1" };

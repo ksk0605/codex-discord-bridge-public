@@ -1,4 +1,4 @@
-export const MAX_STEER_TEXT_LENGTH = 2_000;
+export const MAX_COMMAND_TEXT_LENGTH = 2_000;
 
 export const CODEX_COMMAND = {
   name: "codex",
@@ -63,7 +63,22 @@ export const CODEX_COMMAND = {
           description: "Correction for the running turn",
           required: true,
           min_length: 1,
-          max_length: MAX_STEER_TEXT_LENGTH,
+          max_length: MAX_COMMAND_TEXT_LENGTH,
+        },
+      ],
+    },
+    {
+      type: 1,
+      name: "queue",
+      description: "Queue a separate Codex turn",
+      options: [
+        {
+          type: 3,
+          name: "text",
+          description: "Message for the separate turn",
+          required: true,
+          min_length: 1,
+          max_length: MAX_COMMAND_TEXT_LENGTH,
         },
       ],
     },

@@ -93,6 +93,21 @@ const CODEX_COMMAND = {
     },
     {
       type: 1,
+      name: "queue",
+      description: "Queue a separate Codex turn",
+      options: [
+        {
+          type: 3,
+          name: "text",
+          description: "Message for the separate turn",
+          required: true,
+          min_length: 1,
+          max_length: 2000,
+        },
+      ],
+    },
+    {
+      type: 1,
       name: "interrupt",
       description: "Interrupt the current Codex turn",
     },
@@ -614,7 +629,7 @@ describe("verifyBotToken", () => {
 });
 
 describe("registerApplicationCommands", () => {
-  it("bulk-overwrites the single global codex command with eleven subcommands", async () => {
+  it("bulk-overwrites the single global codex command with twelve subcommands", async () => {
     const fake = await startDiscordServer();
 
     await expect(

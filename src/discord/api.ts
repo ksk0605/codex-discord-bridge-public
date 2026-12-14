@@ -71,6 +71,7 @@ const [
   reasoningSubcommand,
   newSubcommand,
   steerSubcommand,
+  queueSubcommand,
   interruptSubcommand,
   spawnSubcommand,
   stopSubcommand,
@@ -81,9 +82,31 @@ const nameOption = modelSubcommand.options[0];
 const effortOption = reasoningSubcommand.options[0];
 const enabledOption = worklogSubcommand.options[0];
 const confirmOption = newSubcommand.options[0];
-const steerTextOption = steerSubcommand.options[0];
 const botOption = spawnSubcommand.options[0];
 const workspaceOption = spawnSubcommand.options[1];
+
+function textSubcommand(command: typeof steerSubcommand | typeof queueSubcommand) {
+  const option = command.options[0];
+  return z
+    .object({
+      type: z.literal(command.type),
+      name: z.literal(command.name),
+      description: z.literal(command.description),
+      options: z.tuple([
+        z
+          .object({
+            type: z.literal(option.type),
+            name: z.literal(option.name),
+            description: z.literal(option.description),
+            required: z.literal(option.required),
+            min_length: z.literal(option.min_length),
+            max_length: z.literal(option.max_length),
+          })
+          .passthrough(),
+      ]),
+    })
+    .passthrough();
+}
 
 const RegisteredCommandSchema = z
   .object({
@@ -166,25 +189,8 @@ const RegisteredCommandSchema = z
           ]),
         })
         .passthrough(),
-      z
-        .object({
-          type: z.literal(steerSubcommand.type),
-          name: z.literal(steerSubcommand.name),
-          description: z.literal(steerSubcommand.description),
-          options: z.tuple([
-            z
-              .object({
-                type: z.literal(steerTextOption.type),
-                name: z.literal(steerTextOption.name),
-                description: z.literal(steerTextOption.description),
-                required: z.literal(steerTextOption.required),
-                min_length: z.literal(steerTextOption.min_length),
-                max_length: z.literal(steerTextOption.max_length),
-              })
-              .passthrough(),
-          ]),
-        })
-        .passthrough(),
+      textSubcommand(steerSubcommand),
+      textSubcommand(queueSubcommand),
       z
         .object({
           type: z.literal(interruptSubcommand.type),

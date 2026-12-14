@@ -95,8 +95,14 @@ Reply to the bot's question message in the original Discord channel or thread. T
 card explains how to enter an option or a form response. The registered bot owner can answer
 the prompt or use the approval buttons on an approval card.
 
-Use `/codex steer text:<correction>` to send a correction to a running turn from the same
-Discord channel or thread where you started it. Regular messages remain separate queued turns.
+Regular messages (including attachments) steer your running turn in the same Discord
+channel or thread. If no matching turn is active, the message starts a separate turn
+or waits in the queue. Replies to question cards still answer the question.
+
+Use `/codex queue text:<message>` to request a separate turn even while your turn is
+running. It starts immediately when idle. The bot posts a short receipt and the final
+answer in the channel. Use `/codex steer text:<correction>` for a correction that
+should only be delivered if your original turn is still running.
 
 ### Keep a Discord work log
 
